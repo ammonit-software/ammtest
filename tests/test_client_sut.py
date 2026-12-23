@@ -28,8 +28,14 @@ def test_client_error_names_come_from_ammio(ammio, client):
 
 def test_client_sends_booleans_as_numbers(ammio, client):
     ammio.define("flag", 0, type="uint8")
-    client.write("flag", True)  # ammio rejects JSON true as "missing value"
-    assert ammio.values["flag"] == 1
+    client.write("flag", True)  # ammio before 0.6 rejects JSON true
+    assert ammio.requests[-1]["value"] is not True and ammio.values["flag"] == 1
+
+
+def test_client_shows_the_explanation_of_ammio(ammio, client):
+    ammio.define("x", 0, type="uint8")
+    with pytest.raises(AmmioError, match=r"invalid value: x \(300 does not fit 'x' \(uint8\)\)"):
+        client.write("x", 300)
 
 
 def test_client_cannot_connect():

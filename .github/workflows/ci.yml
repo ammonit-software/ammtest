@@ -31,8 +31,31 @@ jobs:
       - name: Build
         run: uv build
 
+  real-ammio:
+    runs-on: ubuntu-latest
+    env:
+      AMMIO_VERSION: v0.6.1
+      AMMIO_SHA256: d901de309b6a9f027a3911e67486f5ad6d9622ae29d0afdeedbfa12b63229479
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: astral-sh/setup-uv@v7
+
+      - name: Download ammio
+        run: |
+          curl -fsSL -o ammio.tar.gz "https://github.com/ammonit-software/ammio/releases/download/$AMMIO_VERSION/ammio-linux-x64.tar.gz"
+          echo "$AMMIO_SHA256  ammio.tar.gz" | sha256sum --check
+          mkdir "$RUNNER_TEMP/ammio" && tar -xzf ammio.tar.gz -C "$RUNNER_TEMP/ammio"
+
+      - name: Install
+        run: uv sync --locked
+
+      - name: Test against the real ammio
+        run: AMMIO_BIN="$RUNNER_TEMP/ammio/ammio" uv run pytest -v tests/test_real_ammio.py
+
   publish:
-    needs: test
+    needs: [test, real-ammio]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     environment: pypi
