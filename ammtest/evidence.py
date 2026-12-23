@@ -22,7 +22,10 @@ from . import __version__
 from .discovery import Case, SafeState
 from .sut import Failure
 
+RESULTS_FILE = "results.json"
+SAFE_STATE_REPORT = "safe_state.txt"
 _W = 80
+_NO_SUT = "(not identified: use --sut)"
 _SEP, _DASH = "=" * _W, "-" * _W
 _PKG_DIR = Path(__file__).resolve().parent
 
@@ -46,7 +49,7 @@ class Outcome:
 # --- environment ---------------------------------------------------------------
 
 
-def run_context(endpoint: str, max_age: float) -> dict:
+def run_context(endpoint: str, max_age: float, sut_id: str | None) -> dict:
     try:
         user = getpass.getuser()
     except Exception:
@@ -58,6 +61,7 @@ def run_context(endpoint: str, max_age: float) -> dict:
         "user": user,
         "host": socket.gethostname(),
         "endpoint": endpoint,
+        "sut": sut_id or None,
         "max_value_age_s": max_age,
     }
 
@@ -178,6 +182,7 @@ def _req_lines(reqs: dict[str, str]) -> list[str]:
 
 def _ctx_lines(ctx: dict, started: datetime) -> list[str]:
     return [
+        _kv("SUT", ctx["sut"] or _NO_SUT),
         _kv("Started", started.strftime("%Y-%m-%d %H:%M:%S")),
         _kv("Executed by", ctx["user"]),
         _kv("Host", ctx["host"]),
@@ -222,15 +227,27 @@ def _safe_state_lines(safe_state: SafeState | None) -> list[str]:
     return [_kv("Safe state", shown(safe_state.path)), _kv("Safe state SHA", safe_state.sha256)]
 
 
-def write_test_header(out: Out, case: Case, git: dict | None, ctx: dict, started: datetime) -> None:
+def _helper_lines(helpers: dict[Path, str], git: dict[Path, dict | None]) -> list[str]:
+    lines = []
+    for path, sha256 in helpers.items():
+        state = git[path]
+        note = "not under git" if state is None else "committed" if state["committed"] else "UNCOMMITTED CHANGES"
+        lines += [f"{shown(path)}  ({note})", f"  {sha256}"]
+    if not lines:
+        return [_kv("Helper files", "(none)")]
+    return [_kv("Helper files", lines[0])] + [" " * 18 + line for line in lines[1:]]
+
+
+def write_test_header(out: Out, case: Case, git: dict[Path, dict | None], ctx: dict, started: datetime) -> None:
     _title(out, "AMMTEST EXECUTION REPORT")
     out.lines([
         _kv("Test", case.id),
         _kv("Description", case.meta.description or "(none)"),
         *_req_lines(case.meta.requirements),
         _kv("File SHA-256", case.sha256),
-        _kv("Git", _git_text(git)),
+        _kv("Git", _git_text(git[case.path])),
         *_safe_state_lines(case.safe_state),
+        *_helper_lines(case.all_helpers, git),
     ])
     out.line(_DASH, "dim")
     out.lines(_ctx_lines(ctx, started))
@@ -273,9 +290,10 @@ def print_test_result(term: Term, outcome: Outcome) -> None:
         term.write(f"    {line}", "fail")
 
 
-def write_safe_state_header(out: Out, safe_state: SafeState, ctx: dict) -> None:
+def write_safe_state_header(out: Out, safe_state: SafeState, git: dict[Path, dict | None], ctx: dict) -> None:
     _title(out, "AMMTEST SAFE STATE (END OF RUN)")
     out.lines(_safe_state_lines(safe_state))
+    out.lines(_helper_lines(safe_state.helpers, git))
     out.lines(_ctx_lines(ctx, datetime.now()))
     out.line(_SEP, "dim")
 
@@ -290,13 +308,14 @@ def write_safe_state_result(out: Out, problem: str | None) -> None:
 # --- summary -----------------------------------------------------------------
 
 
-def build_summary(ctx: dict, started: datetime, outcomes: list[Outcome], not_run: list[str], aborted: str | None,
+def build_summary(ctx: dict, started: datetime, outcomes: list[Outcome], not_run: list[Case], aborted: str | None,
                   final_safe_state: str | None, git: dict[Path, dict | None], run_dir: Path) -> dict:
     """The content of results.json."""
     if aborted or final_safe_state not in (None, "applied"):
         status = "ERROR"
     else:
         status = "PASS" if all(o.status == "PASS" for o in outcomes) else "FAIL"
+    safe_report = run_dir / SAFE_STATE_REPORT
     return {
         **ctx,
         "started": started.isoformat(timespec="seconds"),
@@ -306,12 +325,14 @@ def build_summary(ctx: dict, started: datetime, outcomes: list[Outcome], not_run
         "final_safe_state": final_safe_state,
         "uncommitted_files": sorted(shown(f) for f, state in git.items() if state and not state["committed"]),
         "totals": _totals(outcomes, not_run),
-        "tests": [_test_json(o, run_dir, git[o.case.path]) for o in outcomes],
-        "not_run": not_run,
+        "tests": [_test_json(o, run_dir, git) for o in outcomes],
+        "not_run": [c.id for c in not_run],
+        "requirements": _requirement_verdicts(outcomes, not_run),
+        "safe_state_report_sha256": _sha256_file(safe_report) if safe_report.is_file() else None,
     }
 
 
-def _totals(outcomes: list[Outcome], not_run: list[str]) -> dict:
+def _totals(outcomes: list[Outcome], not_run: list[Case]) -> dict:
     count = lambda s: sum(o.status == s for o in outcomes)  # noqa: E731
     return {
         "tests": len(outcomes) + len(not_run),
@@ -322,7 +343,19 @@ def _totals(outcomes: list[Outcome], not_run: list[str]) -> dict:
     }
 
 
-def _test_json(o: Outcome, run_dir: Path, git: dict | None) -> dict:
+def _requirement_verdicts(outcomes: list[Outcome], not_run: list[Case]) -> dict[str, dict]:
+    """Per requirement: the worst status among the tests of this run that trace to it."""
+    results = [(o.case, o.status) for o in outcomes] + [(c, "NOT RUN") for c in not_run]
+    verdicts: dict[str, dict] = {}
+    for case, status in results:
+        for req in case.meta.requirements:
+            verdict = verdicts.setdefault(req, {"status": "PASS", "tests": []})
+            verdict["status"] = min(verdict["status"], status, key=("FAIL", "ERROR", "NOT RUN", "PASS").index)
+            verdict["tests"].append(case.id)
+    return dict(sorted(verdicts.items()))
+
+
+def _test_json(o: Outcome, run_dir: Path, git: dict[Path, dict | None]) -> dict:
     ss = o.case.safe_state
     return {
         "id": o.case.id,
@@ -330,7 +363,8 @@ def _test_json(o: Outcome, run_dir: Path, git: dict | None) -> dict:
         "description": o.case.meta.description,
         "requirements": o.case.meta.requirements,
         "file_sha256": o.case.sha256,
-        "git": git,
+        "git": git[o.case.path],
+        "helpers": [{"file": shown(f), "sha256": sha, "git": git[f]} for f, sha in o.case.all_helpers.items()],
         "safe_state": None if ss is None else {"file": shown(ss.path), "sha256": ss.sha256},
         "started": o.started.isoformat(timespec="milliseconds"),
         "duration_s": round(o.duration, 3),
@@ -342,13 +376,14 @@ def _test_json(o: Outcome, run_dir: Path, git: dict | None) -> dict:
 
 
 def write_summary(run_dir: Path, s: dict) -> None:
-    (run_dir / "results.json").write_text(json.dumps(s, indent=2) + "\n", encoding="utf-8")
+    (run_dir / RESULTS_FILE).write_text(json.dumps(s, indent=2) + "\n", encoding="utf-8")
 
     commits = sorted({t["git"]["commit"] for t in s["tests"] if t["git"]})
     lines = [
         _SEP,
         f"{'AMMTEST RUN SUMMARY':^{_W}}".rstrip(),
         _SEP,
+        _kv("SUT", s["sut"] or _NO_SUT),
         _kv("Started", s["started"].replace("T", " ")),
         _kv("Finished", s["finished"].replace("T", " ")),
         _kv("Executed by", s["user"]),
@@ -361,6 +396,9 @@ def write_summary(run_dir: Path, s: dict) -> None:
     ]
     lines += [f"  {t['status']:<7}{t['duration_s']:8.3f}s  {t['id']}" for t in s["tests"]]
     lines += [f"  {'NOT RUN':<7}{'':>9}  {case_id}" for case_id in s["not_run"]]
+    if s["requirements"]:
+        lines += [_DASH, "  Requirements, over the tests in this run:"]
+        lines += [f"  {v['status']:<7}  {req}  <- {', '.join(v['tests'])}" for req, v in s["requirements"].items()]
     lines += [_DASH, _kv("Status", s["status"])]
     lines += [_kv(k.replace("_", " ").capitalize(), v) for k, v in s["totals"].items()]
     if s["final_safe_state"]:
@@ -374,7 +412,7 @@ def write_summary(run_dir: Path, s: dict) -> None:
     (run_dir / "summary.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def print_summary(term: Term, run_dir: Path, s: dict) -> None:
+def print_summary(term: Term, run_dir: Path, shown_dir: Path, s: dict) -> None:
     t = s["totals"]
     term.write("-" * 60, "dim")
     for case_id in s["not_run"]:
@@ -390,4 +428,29 @@ def print_summary(term: Term, run_dir: Path, s: dict) -> None:
         term.write(f"Run aborted: {s['aborted']}", "ERROR")
     if s["uncommitted_files"]:
         term.write(f"Warning: uncommitted changes in {', '.join(s['uncommitted_files'])}", "warn")
-    term.write(f"Results: {run_dir}", "dim")
+    term.write(f"Results: {shown_dir}", "dim")
+    term.write(f"SHA-256 of {RESULTS_FILE}: {_sha256_file(run_dir / RESULTS_FILE)}", "dim")
+
+
+# --- verification of saved evidence --------------------------------------------
+
+
+def verify_run(run_dir: Path) -> tuple[list[str], str]:
+    """(problems, SHA-256 of results.json): every report must match the hash saved in results.json."""
+    path = run_dir / RESULTS_FILE
+    try:
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        expected = {t["report"]: t["report_sha256"] for t in saved["tests"]}
+        if saved.get("safe_state_report_sha256"):
+            expected[SAFE_STATE_REPORT] = saved["safe_state_report_sha256"]
+    except (ValueError, KeyError, TypeError) as e:
+        return [f"{RESULTS_FILE} is not a valid results file: {e!r}"], _sha256_file(path)
+    problems = []
+    for name, sha256 in expected.items():
+        if not (run_dir / name).is_file():
+            problems.append(f"missing: {name}")
+        elif _sha256_file(run_dir / name) != sha256:
+            problems.append(f"modified: {name}")
+    present = {f.relative_to(run_dir).as_posix() for f in run_dir.rglob("*.txt")}
+    problems += [f"not part of the run: {name}" for name in sorted(present - set(expected) - {"summary.txt"})]
+    return problems, _sha256_file(path)

@@ -12,7 +12,7 @@
 
 It addresses three pain points in critical-systems testing:
 
-- *The evidence problem*: certification asks for proof, not "it passed". Every run writes one report per test, plus a machine-readable `results.json`. Each report records the exact test file (SHA-256 and git commit), the SUT state before the test, and every stimulus and check.
+- *The evidence problem*: certification asks for proof, not "it passed". Every run writes one report per test, plus a machine-readable `results.json`. Each report records the SUT version, the exact test code (SHA-256 and git commit), the SUT state before the test, and every stimulus and check.
 - *The traceability gap*: requirements and tests drift apart. Here each test declares its requirements, and `ammtest trace` checks them against your requirements file.
 - *The infrastructure tax*: you write stimulus and checks, nothing else.
 
@@ -41,6 +41,7 @@ def test_brake_engages(sut):
 ```bash
 ammtest run tests/                                  # ammio at tcp://127.0.0.1:5555
 ammtest run tests/ -e tcp://10.0.0.7:5555
+ammtest run tests/ --sut "brake-ecu 1.4.2"          # record which SUT build was tested
 ammtest run tests/TC_001_brake.py::test_brake_engages -v   # one test, full log on screen
 ```
 
@@ -55,6 +56,7 @@ safe state (end of run) ... APPLIED
 1 tests: 1 passed, 0 failed, 0 errors
 Safe state (end of run): applied
 Results: results/2026-11-24_16-03-48
+SHA-256 of results.json: 5e0c0b4b0ad0e2b7f3f8f0a4c4b7f5d0c9a86a4f0f0f3a5f7e1f6f0f5b0d9c21
 ```
 
 The evidence report (`results/<date_time>/TC_001_brake.test_brake_engages.txt`):
@@ -71,7 +73,9 @@ The evidence report (`results/<date_time>/TC_001_brake.test_brake_engages.txt`):
   Git:            eeecdf97c1dde4818c9c345fe386f56481933a8b  (committed)
   Safe state:     _safe_state.py
   Safe state SHA: 9f272d00e48bfa87b754c0da0772fe386669109f2bc30df42182225cea0f43c4
+  Helper files:   (none)
 --------------------------------------------------------------------------------
+  SUT:            brake-ecu 1.4.2
   Started:        2026-11-24 16:03:48
   Executed by:    jdoe
   Host:           bench-01
@@ -95,7 +99,7 @@ The evidence report (`results/<date_time>/TC_001_brake.test_brake_engages.txt`):
 
 16:03:49.112    +0.000s  WRITE  brake_request = 1
 16:03:49.319    +0.207s  PASS   brake_status = 1  [== 1]  after 0.207s (timeout 0.5s)
-16:03:50.321    +1.209s  PASS   brake_pressure = 100.0  [in [80, 120]]  held for 1.0s
+16:03:50.321    +1.209s  PASS   brake_pressure = 100.0  [in [80, 120]]  held for 1.0s (98 samples, 10 SUT updates, max gap 0.012s)
 
 --- RESULT ---
 
@@ -124,6 +128,8 @@ A test is a function decorated with `@ammtest` that takes one argument, `sut`. I
 
 - **Checks are soft.** A failed check is logged and recorded, and the test goes on. The test FAILs at the end if any check failed, and the report lists each failure with `file:line`.
 - **Every check returns `True`/`False`.** To stop the test when a precondition fails, write `assert sut.check_until(...)`.
+- **A test must make at least one check.** Without one it verified nothing, so it is an ERROR. A passing plain `assert` leaves nothing in the report and does not count.
+- **`check_stable` reports what it rests on:** the number of samples, how many times the SUT refreshed the value, and the largest gap between samples. `0 SUT updates` means the whole window rests on one value received before it.
 - **Timed checks sample every 10 ms** (`interval=` to change it). Measured times have that resolution plus one ammio round trip. They can never be finer than the bus cycle of ammio's interface (`period_ms`, 100 ms by default).
 
 ### Variables are checked against ammio's variable table
@@ -195,9 +201,9 @@ def safe_state(sut):
 
 | Status | When |
 |--------|------|
-| `PASS` | No check failed |
+| `PASS` | At least one check was made and none failed |
 | `FAIL` | A check failed, or a plain `assert` failed |
-| `ERROR` | The test could not execute: unknown variable, refused write, stale SUT output, bug in the test, `sys.exit()`, safe state failed |
+| `ERROR` | The test could not execute, or verified nothing: no checks, unknown variable, refused write, stale SUT output, bug in the test, `sys.exit()`, safe state failed |
 
 If the connection to ammio is lost, a safe state fails, or you press Ctrl+C, the run stops. The remaining tests are reported as `NOT RUN`.
 
@@ -213,10 +219,11 @@ If the connection to ammio is lost, a safe state fails, or you press Ctrl+C, the
 ## Command line
 
 ```bash
-ammtest run <path> [-e ENDPOINT] [-r RESULTS] [-v] [--max-age SECONDS]   # run tests, write evidence
+ammtest run <path> [-e ENDPOINT] [-r RESULTS] [-v] [--max-age SECONDS] [--sut TEXT]   # run tests, write evidence
 ammtest vars [-e ENDPOINT]                            # list the variables ammio exposes
 ammtest trace <path>                                  # tests -> requirements
 ammtest trace <path> --reqs reqs.csv [--col N] [--delimiter ";"] [--skip-header]
+ammtest verify <results/run>                          # check that saved reports have not been modified
 ```
 
 `trace` does not connect to ammio:
@@ -227,7 +234,7 @@ ammtest trace <path> --reqs reqs.csv [--col N] [--delimiter ";"] [--skip-header]
 | Exit code | Meaning |
 |-----------|---------|
 | `0` | All tests passed / traceability complete |
-| `1` | A test failed or errored / traceability gap |
+| `1` | A test failed or errored / traceability gap / evidence modified |
 | `2` | Could not run or complete: bad usage, import error, no tests, ammio unreachable or lost, safe state failed, evidence not writable, Ctrl+C |
 
 ## Results
@@ -240,15 +247,18 @@ results/2026-11-24_16-03-48/
   results.json                          machine-readable: statuses, requirements, hashes, git state, timings
 ```
 
+`summary.txt` and `results.json` also give a verdict per requirement: the worst status among the tests *of that run* that trace to it. Run the whole suite before reading it as the state of a requirement.
+
 Configuration management of the evidence:
 
-- **Exact code identified:** each report records the SHA-256 of the test file and of the safe-state file, plus the git commit. The bytes that are hashed are the bytes that run, never a cached `.pyc`. Imported helper files are not hashed.
+- **SUT identified:** `--sut TEXT` (or `AMMTEST_SUT`) records the version, build or serial number under test. ammtest cannot find it out by itself, so a report without it says `(not identified)`.
+- **Exact code identified:** each report records the SHA-256 of the test file and of the safe-state file, plus the git commit. The bytes that are hashed are the bytes that run, never a cached `.pyc`. Every local file they import, directly or through another helper, is hashed and checked against git too (a helper imported inside a function may still run from a cached `.pyc`). Installed packages and modules loaded by name with `importlib` are not covered.
 - **Uncommitted changes flagged:** an executed file that is modified or untracked is marked `(UNCOMMITTED CHANGES)`. The run also ends with a warning, so an informal run can't pass as formal evidence.
-- **Reports can't be edited unnoticed:** `results.json` holds the SHA-256 of every report.
+- **Edited reports are detected:** `results.json` holds the SHA-256 of every report and `ammtest verify` checks them. `results.json` itself is protected only if you keep its SHA-256 (printed at the end of the run) somewhere else, such as a signed test record.
 
 ## Design for qualification
 
-- **Small and reviewable.** About 1,500 lines including docstrings, a single runtime dependency (`pynng`), and no plugins or hidden configuration.
+- **Small and reviewable.** About 1,700 lines including docstrings, a single runtime dependency (`pynng`), and no plugins or hidden configuration.
 - **Deterministic evidence.** Report text comes from explicit condition objects, never from parsing source code. Values are logged as ammio actually stores them.
 - **Verified.** The framework has its own test suite (`uv run pytest`), run against an in-process fake ammio that mirrors ammio's protocol (error codes, directions, C-cast storage). CI runs it on Linux and Windows, with Python 3.12 and 3.13.
 

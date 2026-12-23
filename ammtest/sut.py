@@ -190,19 +190,25 @@ class Sut:
         require_nonneg(duration=duration, interval=interval)
         self._var(var_id)
         cond = as_condition(expected)
+        samples, gap, previous, stamps = 0, 0.0, 0.0, set()
         start = time.monotonic()
         while True:
             elapsed = time.monotonic() - start  # taken before the read: last sample is at/after `duration`
-            value = self._read(var_id)
+            value, stamp = self._sample(var_id)
+            samples, gap, previous = samples + 1, max(gap, elapsed - previous), elapsed
+            stamps.add(stamp)
             if not cond(value):
                 return self._verdict(
                     "check_stable", False,
                     f"{var_id} = {value!r}  [{cond}]  broke after {elapsed:.3f}s (required {duration}s)",
                 )
             if elapsed >= duration:
+                # What the claim rests on: between samples, and between SUT updates, nothing is known.
+                updates = f", {len(stamps) - 1} SUT updates" if self._var(var_id).get("dir") == "output" else ""
                 return self._verdict(
                     "check_stable", True,
-                    f"{var_id} = {value!r}  [{cond}]  held for {duration}s",
+                    f"{var_id} = {value!r}  [{cond}]  held for {duration}s "
+                    f"({samples} samples{updates}, max gap {gap:.3f}s)",
                 )
             time.sleep(min(interval, duration - elapsed))
 
@@ -254,11 +260,15 @@ class Sut:
         return info
 
     def _read(self, var_id: str) -> Value:
+        return self._sample(var_id)[0]
+
+    def _sample(self, var_id: str) -> tuple[Value, int | None]:
+        """(value, timestamp), refused if stale."""
         info = self._var(var_id)
         value, stamp = self._client.read_sample(var_id)
         if self.max_age and info.get("dir") == "output":
             check_fresh(var_id, stamp, self.max_age)
-        return value
+        return value, stamp
 
     def _snapshot(self) -> list[tuple[str, str, str, str, str]]:
         """(var_id, type, dir, value, freshness) for every variable, sorted by name.

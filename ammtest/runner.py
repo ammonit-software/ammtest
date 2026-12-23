@@ -75,6 +75,9 @@ def _execute(outcome: Outcome, client: AmmioClient, sut: Sut, out: Out, log: Log
             outcome.duration = time.monotonic() - t0
         if sut.failures:
             outcome.status = "FAIL"
+        elif not sut.passed:
+            outcome.status = "ERROR"
+            outcome.error = "the test made no checks, so it verified nothing (a plain assert leaves no evidence)"
     except AssertionError as e:
         outcome.status, outcome.error = "FAIL", format_exception(e)
     except AmmioConnectionError as e:
@@ -87,7 +90,7 @@ def _execute(outcome: Outcome, client: AmmioClient, sut: Sut, out: Out, log: Log
         outcome.status, outcome.error = "ERROR", format_exception(e)
 
 
-def _run_one(case: Case, client: AmmioClient, run_dir: Path, ctx: dict, git: dict | None,
+def _run_one(case: Case, client: AmmioClient, run_dir: Path, ctx: dict, git: dict[Path, dict | None],
              term: Term, verbose: bool) -> Outcome:
     outcome = Outcome(case, datetime.now(), case.rel.parent / f"{case.rel.stem}.{case.func.__name__}.txt")
     report = run_dir / outcome.report
@@ -110,13 +113,13 @@ def _run_one(case: Case, client: AmmioClient, run_dir: Path, ctx: dict, git: dic
 
 
 def _final_safe_state(safe_state: SafeState, client: AmmioClient, run_dir: Path, ctx: dict,
-                      term: Term, verbose: bool) -> str:
+                      git: dict[Path, dict | None], term: Term, verbose: bool) -> str:
     """Leave the SUT in safe state at the end of the run; logged to safe_state.txt."""
     if not verbose:
         term.write("safe state (end of run) ... ", end="")
-    with (run_dir / "safe_state.txt").open("w", encoding="utf-8") as f:
+    with (run_dir / evidence.SAFE_STATE_REPORT).open("w", encoding="utf-8") as f:
         out = Out(f, term if verbose else None)
-        evidence.write_safe_state_header(out, safe_state, ctx)
+        evidence.write_safe_state_header(out, safe_state, git, ctx)
         out.section("LOG")
         problem = _apply_safe_state(safe_state, client, Logger(out), ctx["max_value_age_s"])
         evidence.write_safe_state_result(out, problem)
@@ -147,8 +150,11 @@ def _new_run_dir(results: Path, now: datetime) -> Path:
 
 
 def run(path: str | Path, endpoint: str, results: str | Path = "results", verbose: bool = False,
-        max_age: float = DEFAULT_MAX_AGE) -> int:
-    """Discover and run every test under `path`. Returns the process exit code."""
+        max_age: float = DEFAULT_MAX_AGE, sut_id: str | None = None) -> int:
+    """Discover and run every test under `path`. Returns the process exit code.
+
+    `sut_id` is free text identifying the SUT under test (version, build, serial number).
+    """
     if sys.flags.optimize:
         raise CollectionError("python -O (PYTHONOPTIMIZE) removes the assert statements of the tests: run without it")
     try:
@@ -159,10 +165,9 @@ def run(path: str | Path, endpoint: str, results: str | Path = "results", verbos
     if not cases:
         raise CollectionError(f"no @ammtest tests found in {path}")
 
-    ctx = evidence.run_context(endpoint, max_age)
+    ctx = evidence.run_context(endpoint, max_age, sut_id)
     term = Term(sys.stdout.isatty() and "NO_COLOR" not in os.environ)
-    files = {c.path for c in cases} | {c.safe_state.path for c in cases if c.safe_state}
-    git = {f: evidence.git_state(f) for f in files}
+    git = {f: evidence.git_state(f) for f in set().union(*(c.files for c in cases))}
     started = datetime.now()
     outcomes: list[Outcome] = []
     final_safe_state = None
@@ -174,21 +179,21 @@ def run(path: str | Path, endpoint: str, results: str | Path = "results", verbos
         run_dir = shown_dir.absolute()  # a test may change the working directory
         try:
             for case in cases:
-                outcomes.append(_run_one(case, client, run_dir, ctx, git[case.path], term, verbose))
+                outcomes.append(_run_one(case, client, run_dir, ctx, git, term, verbose))
                 if outcomes[-1].abort:
                     break
             last = outcomes[-1]
             if last.unsafe and case.safe_state:
                 final_safe_state = f"NOT APPLIED: {last.unsafe}"
             elif case.safe_state:
-                final_safe_state = _final_safe_state(case.safe_state, client, run_dir, ctx, term, verbose)
+                final_safe_state = _final_safe_state(case.safe_state, client, run_dir, ctx, git, term, verbose)
         except BaseException:  # not a test error: evidence not writable, or Ctrl+C outside a test
             if case.safe_state:
                 _emergency_safe_state(case.safe_state, client, max_age, term)
             raise
 
-    not_run = [c.id for c in cases[len(outcomes):]]
+    not_run = cases[len(outcomes):]
     summary = evidence.build_summary(ctx, started, outcomes, not_run, last.abort, final_safe_state, git, run_dir)
     evidence.write_summary(run_dir, summary)
-    evidence.print_summary(term, shown_dir, summary)
+    evidence.print_summary(term, run_dir, shown_dir, summary)
     return {"PASS": EXIT_PASS, "FAIL": EXIT_FAIL, "ERROR": EXIT_ERROR}[summary["status"]]

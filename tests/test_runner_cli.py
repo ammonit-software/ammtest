@@ -318,7 +318,12 @@ def test_ctrl_c_still_applies_safe_state(sut_vars, tmp_path):
 
 def test_failing_final_safe_state_is_an_error(sut_vars, tmp_path):
     write(tmp_path, "_safe_state.py", "def safe_state(sut):\n    sut.check('brake_request', 0)\n", header="")
-    write(tmp_path, "t.py", "@ammtest()\ndef test(sut):\n    sut.write('brake_request', 1)\n")
+    write(tmp_path, "t.py", """
+        @ammtest()
+        def test(sut):
+            sut.write("brake_request", 1)
+            sut.check("pressure", 100)
+        """)
     assert run(tmp_path / "t.py", sut_vars.endpoint, tmp_path / "results") == 2
     data = outputs(tmp_path / "results")[1]
     assert data["tests"][0]["status"] == "PASS"
@@ -539,10 +544,11 @@ def test_test_may_change_the_working_directory(sut_vars, tmp_path, monkeypatch):
         @ammtest()
         def test_1(sut):
             os.chdir("..")
+            sut.check("pressure", 100)
 
         @ammtest()
         def test_2(sut):
-            pass
+            sut.check("pressure", 100)
         """)
     assert run("t.py", sut_vars.endpoint) == 0
     assert outputs(tmp_path / "results")[1]["totals"]["passed"] == 2
@@ -555,3 +561,127 @@ def test_unusable_paths_exit_2(sut_vars, tmp_path, capsys):
     assert main(["trace", str(path), "--reqs", str(tmp_path)]) == 2  # a folder
     assert main(["trace", str(path), "--reqs", str(tmp_path / "file")]) == 2  # not UTF-8
     assert "cannot read requirements file" in capsys.readouterr().err
+
+
+# --- the evidence proves what it claims -------------------------------------------
+
+
+@pytest.mark.parametrize("body", ["pass", "assert sut.read('pressure') == 100"])
+def test_test_without_checks_is_an_error(sut_vars, tmp_path, body):
+    write(tmp_path, "t.py", f"@ammtest()\ndef test(sut):\n    {body}\n")
+    assert run(tmp_path, sut_vars.endpoint, tmp_path / "results") == 1
+    run_dir, data = outputs(tmp_path / "results")
+    assert data["tests"][0]["status"] == "ERROR"
+    assert "made no checks" in (run_dir / "t.test.txt").read_text()
+
+
+def test_helper_files_are_identified(sut_vars, tmp_path):
+    tests = tmp_path / "tests"
+    write(tests, "_direct.py", "import json\nimport pynng\nfrom _pkg.sub import Y\n", header="")
+    write(tests, "_pkg/__init__.py", "", header="")
+    write(tests, "_pkg/sub.py", "from .deep import Y\n", header="")
+    write(tests, "_pkg/deep.py", "Y = 1\n", header="")
+    write(tests, "_lazy.py", "Z = 1\n", header="")
+    write(tests, "_for_safe_state.py", "", header="")
+    write(tests, "_unused.py", "", header="")
+    write(tests, "_safe_state.py", "import _for_safe_state\n" + SAFE_STATE, header="")
+    write(tests, "t.py", """
+        import _direct
+
+        @ammtest()
+        def test(sut):
+            from _lazy import Z
+            sut.check("pressure", 100)
+        """)
+    assert run(tests, sut_vars.endpoint, tmp_path / "results") == 0
+    run_dir, data = outputs(tmp_path / "results")
+    helpers = {h["file"].replace("\\", "/").split("/tests/")[1]: h["sha256"] for h in data["tests"][0]["helpers"]}
+    assert set(helpers) == {"_direct.py", "_pkg/__init__.py", "_pkg/sub.py", "_pkg/deep.py", "_lazy.py",
+                            "_for_safe_state.py"}  # no standard library, no installed packages
+    assert helpers["_pkg/deep.py"] == hashlib.sha256((tests / "_pkg" / "deep.py").read_bytes()).hexdigest()
+    assert helpers["_pkg/deep.py"] in (run_dir / "t.test.txt").read_text()
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git not installed")
+def test_uncommitted_helper_is_flagged(sut_vars, tmp_path, capsys):
+    repo = tmp_path / "repo"
+    write(repo, "_git_helper.py", "X = 100\n", header="")
+    write(repo, "t.py", "from _git_helper import X\n\n@ammtest()\ndef test(sut):\n    sut.check('pressure', X)\n")
+    git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+    for args in (["init", "-q"], ["add", "."], ["commit", "-q", "-m", "test"]):
+        subprocess.run([*git, *args], check=True)
+    write(repo, "_git_helper.py", "X = 100  # local edit\n", header="")
+
+    assert run(repo, sut_vars.endpoint, tmp_path / "results") == 0
+    run_dir, data = outputs(tmp_path / "results")
+    assert data["tests"][0]["git"]["committed"] is True
+    assert [f.endswith("_git_helper.py") for f in data["uncommitted_files"]] == [True]
+    assert "_git_helper.py  (UNCOMMITTED CHANGES)" in (run_dir / "t.test.txt").read_text()
+    assert "Warning: uncommitted changes in" in capsys.readouterr().out
+
+
+def test_sut_identification(sut_vars, tmp_path, suite, monkeypatch):
+    args = ["run", str(suite / "TC_001.py"), "-e", sut_vars.endpoint, "-r"]
+    assert main([*args, str(tmp_path / "r1"), "--sut", "brake-ecu 1.4.2"]) == 0
+    run_dir, data = outputs(tmp_path / "r1")
+    assert data["sut"] == "brake-ecu 1.4.2"
+    for name in ("TC_001.test_brake.txt", "summary.txt"):
+        assert "SUT:            brake-ecu 1.4.2" in (run_dir / name).read_text()
+    monkeypatch.setenv("AMMTEST_SUT", "from env")
+    assert main([*args, str(tmp_path / "r2")]) == 0
+    assert outputs(tmp_path / "r2")[1]["sut"] == "from env"
+    monkeypatch.delenv("AMMTEST_SUT")
+    assert main([*args, str(tmp_path / "r3")]) == 0
+    run_dir, data = outputs(tmp_path / "r3")
+    assert data["sut"] is None and "(not identified" in (run_dir / "summary.txt").read_text()
+
+
+def test_requirement_verdicts(sut_vars, tmp_path):
+    write(tmp_path, "t.py", """
+        @ammtest(requirements={"R-ok": "A", "R-mixed": "A"})
+        def test_1(sut):
+            sut.check("pressure", 100)
+
+        @ammtest(requirements={"R-mixed": "A"})
+        def test_2(sut):
+            sut.check("pressure", 0)
+
+        @ammtest(requirements={"R-error": "A"})
+        def test_3(sut):
+            raise KeyboardInterrupt
+
+        @ammtest(requirements={"R-ok-late": "A", "R-mixed": "A"})
+        def test_4(sut):
+            sut.check("pressure", 100)
+        """)
+    assert run(tmp_path, sut_vars.endpoint, tmp_path / "results") == 2
+    run_dir, data = outputs(tmp_path / "results")
+    assert {r: v["status"] for r, v in data["requirements"].items()} == {
+        "R-ok": "PASS", "R-mixed": "FAIL", "R-error": "ERROR", "R-ok-late": "NOT RUN"}
+    assert data["requirements"]["R-mixed"]["tests"] == ["t.py::test_1", "t.py::test_2", "t.py::test_4"]
+    assert "  FAIL     R-mixed  <- t.py::test_1, " in (run_dir / "summary.txt").read_text()
+
+
+def test_verify(sut_vars, tmp_path, suite, capsys):
+    write(suite, "_safe_state.py", SAFE_STATE, header="")
+    assert run(suite, sut_vars.endpoint, tmp_path / "results") == 1
+    run_dir, _ = outputs(tmp_path / "results")
+    digest = hashlib.sha256((run_dir / "results.json").read_bytes()).hexdigest()
+    assert f"SHA-256 of results.json: {digest}" in capsys.readouterr().out
+    assert main(["verify", str(run_dir)]) == 0
+    assert digest in capsys.readouterr().out
+
+    report = run_dir / "sub" / "TC_002.test_fails.txt"
+    report.write_text(report.read_text().replace("FAIL", "PASS"))
+    (run_dir / "safe_state.txt").write_text("edited")
+    (run_dir / "TC_001.test_brake.txt").unlink()
+    (run_dir / "TC_009.test_extra.txt").write_text("forged")
+    assert main(["verify", str(run_dir)]) == 1
+    out = capsys.readouterr().out
+    for line in ("modified: sub/TC_002.test_fails.txt", "modified: safe_state.txt", "missing: TC_001.test_brake.txt",
+                 "not part of the run: TC_009.test_extra.txt", "4 problem(s)"):
+        assert line in out
+
+    (run_dir / "results.json").write_text("{}")
+    assert main(["verify", str(run_dir)]) == 1
+    assert main(["verify", str(tmp_path / "nowhere")]) == 2

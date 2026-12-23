@@ -1,3 +1,4 @@
+import re
 import threading
 import time
 
@@ -284,3 +285,16 @@ def test_client_reports_rejected_handshake(ammio, monkeypatch):
     monkeypatch.setattr(ammio, "_handle", lambda req: {"error": 4})
     with pytest.raises(AmmioError, match="error 4: list_errors"):
         AmmioClient(ammio.endpoint)
+
+
+def test_check_stable_reports_what_it_rests_on(ammio, sut):
+    ammio.define("live", 1, dir="output")
+    ammio.define("silent", 1, dir="output")
+    ammio.define("cmd", 1)
+    ammio.freeze("silent", 0.1)  # fresh enough to be read, but never updated during the check
+    for var in ("live", "silent", "cmd"):
+        assert sut.check_stable(var, 1, duration=0.1)
+    live, silent, cmd = sut.lines
+    assert re.search(r"held for 0.1s \(\d+ samples, [1-9]\d* SUT updates, max gap 0\.\d{3}s\)", live)
+    assert " samples, 0 SUT updates, " in silent
+    assert "SUT updates" not in cmd
