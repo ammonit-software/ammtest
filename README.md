@@ -182,7 +182,7 @@ A signal is a SUT variable, declared as an `Input` (the test drives it) or an `O
 - **`require` is not a check.** It stops the test (FAIL) when it is not met, but meeting it does not verify anything: a test with only preconditions is an ERROR.
 - **A test must make at least one check.** Without one it verified nothing, so it is an ERROR. A passing plain `assert` leaves nothing in the report and does not count.
 - **`check_stable` and `holding` report what they rest on:** the number of samples, how many times the SUT refreshed the value, and the largest gap between samples. `0 SUT updates` means the whole window rests on one value received before it.
-- **Timed checks sample every 10 ms** (`interval=` to change it). Measured times have that resolution plus one ammio round trip. They can never be finer than the bus cycle of ammio's interface (`period_ms`, 100 ms by default).
+- **Timed checks sample every 10 ms** (`interval=` to change it). Measured times have that resolution plus one ammio round trip. They can never be finer than the bus cycle set in ammio's config (`period_ms`, 100 ms by default).
 
 ### Variables are checked against ammio's variable table
 
@@ -193,12 +193,12 @@ signals do not match ammio at tcp://127.0.0.1:5555:
   unknown variable 'brake_stauts' (did you mean 'brake_status'?)
 ```
 
-A value that ammio would silently corrupt is never written. These cases fail the test as ERROR before anything is sent:
+A write that can't be stored correctly never reaches the SUT. These cases fail the test as ERROR, and ammtest catches them before sending anything:
 
 - **Writing a SUT output:** outputs are read-only.
-- **Values the type can't hold.** ammio stores values with a plain C cast, so without this check:
-  - `300` written to a `uint8` would be stored as `44`;
-  - `1.7` written to an `int16` would be stored as `1`.
+- **Values the type can't hold:** for example `300` to a `uint8`, or `1.7` to an `int16`.
+
+ammio v0.6.0 and later also reject values that don't fit (error code `6`). Earlier versions store them with a plain C cast (`300` becomes `44`, `1.7` becomes `1`) and report no error, so with those versions ammtest's check is the only protection.
 
 When the stored value differs from the written one, the log shows both:
 
@@ -213,7 +213,7 @@ Compare `float32` values with `.approx`, not equality.
 
 ammio keeps the last value it received for each output. If the bus or the SUT goes silent, `read` keeps returning that last value, and a test could pass against data that is minutes old.
 
-Every reply from ammio carries the time the value was last received from the SUT, and ammtest checks it on every read of an output:
+ammio's reply to each `read` of an output carries the time the value was last received from the SUT, and ammtest checks it every time:
 
 ```
 StaleValueError: 'brake_status' is stale: last received from the SUT 5.006s ago (max age 1.0s)
@@ -306,7 +306,7 @@ Configuration management of the evidence:
 
 - **Small and reviewable.** About 1,900 lines including docstrings, a single runtime dependency (`pynng`), and no plugins or hidden configuration.
 - **Deterministic evidence.** Report text comes from explicit condition objects, never from parsing source code. Values are logged as ammio actually stores them.
-- **Verified.** The framework has its own test suite (`uv run pytest`), run against an in-process fake ammio that mirrors ammio's protocol (error codes, directions, C-cast storage). CI runs it on Linux and Windows, with Python 3.12 and 3.13.
+- **Verified.** The framework has its own test suite (`uv run pytest`), run against an in-process fake ammio that mirrors the ammio v0.5.0 protocol (error codes, directions, C-cast storage). CI runs it on Linux and Windows, with Python 3.12 and 3.13.
 
 ## Migrating from 0.2
 
