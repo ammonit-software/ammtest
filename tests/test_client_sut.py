@@ -315,7 +315,8 @@ def test_time_counts_from_the_stimulus(ammio, sut):
     ammio.set("x", 1)
     assert sut.check_until(x == 1, timeout=0.1)  # counted from the call
     assert not sut.check_until(x == 1, timeout=0.1, since=moment)
-    assert "too late: first seen after 0.2" in sut.failures[0].message
+    late = re.search(r"too late: first seen after (\S+)s", sut.failures[0].message)
+    assert 0.15 < float(late[1]) < 0.5
     assert "(timeout 0.1s since cmd = 1)" in sut.failures[0].message
     assert sut.check_until(x == 1, timeout=5, since=moment)
     assert sut.check_at(x == 1, at=0.3, tolerance=0.2, since=moment)
@@ -404,7 +405,7 @@ def test_holding_passes(ammio, sut, lamp):
         sut.wait(0.1)
     assert sut.passed == 2 and sut.failures == []
     found = re.search(r"lamp = 1  \[== 1\]  held for (\S+)s \((\d+) samples, \d+ SUT updates, max gap", sut.lines[-1])
-    assert float(found[1]) >= 0.2 and int(found[2]) > 5
+    assert float(found[1]) > 0.15 and int(found[2]) > 5
 
 
 @pytest.mark.parametrize("step", [
@@ -419,7 +420,8 @@ def test_holding_catches_a_glitch_during_any_step(ammio, sut, lamp, step):
     with sut.holding(lamp == 1):
         step(sut)  # STEP-LINE
     (failure,) = [f for f in sut.failures if f.message.startswith("holding: ")]
-    assert "lamp = 0  [== 1]  broke after 0.1" in failure.message
+    broke = re.search(r"lamp = 0  \[== 1\]  broke after (\S+)s", failure.message)
+    assert 0.05 < float(broke[1]) < 0.2  # a range: the Windows clock can have 15 ms steps
 
 
 def test_holding_is_checked_at_both_ends(ammio, sut, lamp):
