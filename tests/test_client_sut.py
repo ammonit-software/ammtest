@@ -81,6 +81,8 @@ def test_write_to_output_is_refused(ammio, sut):
         ("uint16", -1, "uint16 range"),
         ("int16", 1.7, "whole numbers"),  # ammio would store 1
         ("float32", 1e39, "float32 range"),
+        ("bool", 5, "only holds True or False"),
+        ("bool", 0.5, "only holds True or False"),
         ("float64", float("nan"), "finite number"),
         ("float64", "1", "finite number"),
     ],
@@ -445,3 +447,14 @@ def test_nested_holding(ammio, sut, lamp):
     with sut.holding(lamp == 1), sut.holding(Input("x") == 0):
         sut.wait(0.15)
     assert sut.passed == 1 and len(sut.failures) == 1
+
+
+def test_bool_variables(ammio, sut):
+    ammio.define("locked", False, type="bool")
+    locked = Input("locked")
+    sut.write(locked, True)
+    assert sut.read(locked) is True
+    assert sut.check(locked == 1) and sut.check(locked == True)  # noqa: E712
+    sut.write(locked, 0)
+    assert sut.lines[0] == "WRITE  locked = True"
+    assert sut.lines[-1] == "WRITE  locked = 0  (stored as bool False)"

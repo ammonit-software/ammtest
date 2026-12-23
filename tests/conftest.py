@@ -24,6 +24,8 @@ def c_cast(vtype, value):
         bits, signed = INT_BITS[vtype]
         v = int(value) & ((1 << bits) - 1)  # truncation + wrap, like a C cast
         return v - (1 << bits) if signed and v >= 1 << (bits - 1) else v
+    if vtype == "bool":
+        return bool(value)
     if vtype == "float32":
         return struct.unpack("<f", struct.pack("<f", value))[0]
     return float(value)

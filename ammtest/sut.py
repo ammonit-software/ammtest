@@ -38,6 +38,10 @@ def stored_value(var_id: str, vtype: str | None, value: Value) -> Value:
         value = int(value)
     if not isinstance(value, (int, float)) or not math.isfinite(value):
         raise ValueError(f"cannot write {value!r} to {var_id!r}: a finite number is required")
+    if vtype == "bool":
+        if value not in (0, 1):
+            raise ValueError(f"cannot write {value!r} to {var_id!r}: a bool only holds True or False")
+        return bool(value)
     if vtype in INT_RANGES:
         low, high = INT_RANGES[vtype]
         if value != int(value):
