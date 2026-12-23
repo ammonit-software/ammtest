@@ -1,8 +1,8 @@
 """Shared fixtures: an in-process fake ammio that mirrors the real ammio protocol.
 
-Mirrors ammio's var_server: error codes and names, `input`/`output` directions
-(outputs are read-only for clients), numeric-only writes (JSON booleans are
-rejected as "missing value"), and C-cast storage per type.
+Mirrors ammio 0.6: error codes and names, `input`/`output` directions (outputs
+are read-only for clients), and storage per type; a value that doesn't fit is
+rejected. test_real_ammio.py checks that both give the same answers.
 """
 
 import json
@@ -19,21 +19,26 @@ INT_BITS = {"uint8": (8, False), "int8": (8, True), "uint16": (16, False),
             "int16": (16, True), "uint32": (32, False), "int32": (32, True)}
 
 
-def c_cast(vtype, value):
+def store(vtype, value):
+    """What a variable of type `vtype` holds after writing `value`; None if it doesn't fit."""
     if vtype in INT_BITS:
         bits, signed = INT_BITS[vtype]
-        v = int(value) & ((1 << bits) - 1)  # truncation + wrap, like a C cast
-        return v - (1 << bits) if signed and v >= 1 << (bits - 1) else v
+        low, high = (-(1 << (bits - 1)), (1 << (bits - 1)) - 1) if signed else (0, (1 << bits) - 1)
+        return int(value) if value == int(value) and low <= value <= high else None
     if vtype == "bool":
-        return bool(value)
+        return bool(value) if value in (0, 1) else None
     if vtype == "float32":
-        return struct.unpack("<f", struct.pack("<f", value))[0]
+        try:
+            return struct.unpack("<f", struct.pack("<f", value))[0]
+        except OverflowError:
+            return None
     return float(value)
 
 
 class FakeAmmio:
     ERRORS = {"0": "ok", "1": "variable not found", "2": "read-only variable",
-              "3": "invalid json", "4": "invalid command", "5": "missing value"}
+              "3": "invalid json", "4": "invalid command", "5": "missing value",
+              "6": "invalid value"}
 
     def __init__(self):
         self.endpoint = f"inproc://ammtest-{uuid.uuid4().hex}"
@@ -84,13 +89,16 @@ class FakeAmmio:
         vtype, vdir = self._info(var_id)
         if cmd == "read":
             stamp = self.stamps.get(var_id, time.time_ns())
-            return {"var_id": var_id, "type": 0, "timestamp": float(stamp), "value": self.values[var_id]}
+            return {"var_id": var_id, "type": 0, "timestamp": stamp, "value": self.values[var_id]}
         if vdir == "output":
             return {"error": 2}
-        value = req.get("value")
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
-            return {"error": 5}
-        self.values[var_id] = c_cast(vtype, value)
+        if "value" not in req:
+            return {"error": 5, "message": "missing 'value'"}
+        value = req["value"]
+        stored = store(vtype, value) if isinstance(value, (int, float)) else None
+        if stored is None:
+            return {"error": 6, "message": f"{value!r} does not fit {var_id!r} ({vtype})"}
+        self.values[var_id] = stored
         return {"status": "ok"}
 
     def _serve(self):

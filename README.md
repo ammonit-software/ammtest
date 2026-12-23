@@ -306,7 +306,7 @@ Configuration management of the evidence:
 
 - **Small and reviewable.** About 1,900 lines including docstrings, a single runtime dependency (`pynng`), and no plugins or hidden configuration.
 - **Deterministic evidence.** Report text comes from explicit condition objects, never from parsing source code. Values are logged as ammio actually stores them.
-- **Verified.** The framework has its own test suite (`uv run pytest`), run against an in-process fake ammio that mirrors the ammio v0.5.0 protocol (error codes, directions, C-cast storage). CI runs it on Linux and Windows, with Python 3.12 and 3.13.
+- **Verified.** The framework has its own test suite (`uv run pytest`), run against an in-process fake ammio that mirrors ammio 0.6 (error codes, directions, storage per type). CI runs it on Linux and Windows, with Python 3.12 and 3.13. On Linux, CI also runs it end to end against a released ammio, over Modbus TCP with a simulated controller, and checks that the fake answers like the real one.
 
 ## Migrating from 0.1
 
@@ -335,6 +335,7 @@ Version 0.2 was never published. If you used it from the repository: quoted name
 ```bash
 uv sync
 uv run pytest
+AMMIO_BIN=path/to/ammio uv run pytest tests/test_real_ammio.py   # also against a real ammio
 ```
 
 ## Related Projects

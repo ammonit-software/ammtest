@@ -73,7 +73,8 @@ class AmmioClient:
         code = reply.get("error")
         if code is not None:
             name = self._errors.get(str(code), f"error {code}")
-            raise AmmioError(f"{name}: {request.get('var_id', request['cmd'])}")
+            detail = f" ({reply['message']})" if reply.get("message") else ""  # ammio 0.6 and later
+            raise AmmioError(f"{name}: {request.get('var_id', request['cmd'])}{detail}")
         return reply
 
     def read(self, var_id: str) -> Value:
