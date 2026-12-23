@@ -1,3 +1,4 @@
+import re
 import threading
 import time
 
@@ -258,3 +259,42 @@ def test_check_at_never(ammio, sut):
     ammio.set("x", 0)
     assert not sut.check_at("x", 1, at=0.1, tolerance=0.05)
     assert "no transition" in sut.failures[0].message
+
+
+# --- invalid limits and replies ---------------------------------------------------
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), -1])
+def test_limits_must_be_finite(ammio, client, sut, bad):
+    from ammtest import Sut
+
+    ammio.set("x", 1)
+    for call in (
+        lambda: Sut(client, max_age=bad),  # NaN would silently disable the stale check
+        lambda: sut.wait(bad),
+        lambda: sut.check_until("x", 0, timeout=bad),  # NaN would never time out
+        lambda: sut.check_until("x", 0, timeout=1, interval=bad),
+        lambda: sut.check_stable("x", 1, duration=bad),
+        lambda: sut.check_at("x", 0, at=bad),
+    ):
+        with pytest.raises(ValueError, match="finite number >= 0"):
+            call()
+
+
+def test_client_reports_rejected_handshake(ammio, monkeypatch):
+    monkeypatch.setattr(ammio, "_handle", lambda req: {"error": 4})
+    with pytest.raises(AmmioError, match="error 4: list_errors"):
+        AmmioClient(ammio.endpoint)
+
+
+def test_check_stable_reports_what_it_rests_on(ammio, sut):
+    ammio.define("live", 1, dir="output")
+    ammio.define("silent", 1, dir="output")
+    ammio.define("cmd", 1)
+    ammio.freeze("silent", 0.1)  # fresh enough to be read, but never updated during the check
+    for var in ("live", "silent", "cmd"):
+        assert sut.check_stable(var, 1, duration=0.1)
+    live, silent, cmd = sut.lines
+    assert re.search(r"held for 0.1s \(\d+ samples, [1-9]\d* SUT updates, max gap 0\.\d{3}s\)", live)
+    assert " samples, 0 SUT updates, " in silent
+    assert "SUT updates" not in cmd

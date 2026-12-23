@@ -7,6 +7,7 @@ by the SHA-256 of its file and the git commit, which cannot drift.
 from dataclasses import dataclass
 
 META_ATTR = "__ammtest__"
+registered: list = []  # every decorated function, so discovery can notice one replaced by a later namesake
 
 
 @dataclass(frozen=True)
@@ -41,6 +42,7 @@ def ammtest(*, description: str = "", requirements: dict[str, str] | None = None
 
     def decorator(func):
         setattr(func, META_ATTR, meta)
+        registered.append(func)
         return func
 
     return decorator

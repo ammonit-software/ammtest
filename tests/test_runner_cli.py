@@ -1,13 +1,16 @@
 import hashlib
 import json
+import os
 import shutil
 import subprocess
+import sys
 import textwrap
 
 import pytest
 
 from ammtest.cli import main
-from ammtest.runner import CollectionError, discover, run
+from ammtest.discovery import CollectionError, discover
+from ammtest.runner import run
 
 HEADER = "from ammtest import ammtest, between\n\n"
 
@@ -315,7 +318,12 @@ def test_ctrl_c_still_applies_safe_state(sut_vars, tmp_path):
 
 def test_failing_final_safe_state_is_an_error(sut_vars, tmp_path):
     write(tmp_path, "_safe_state.py", "def safe_state(sut):\n    sut.check('brake_request', 0)\n", header="")
-    write(tmp_path, "t.py", "@ammtest()\ndef test(sut):\n    sut.write('brake_request', 1)\n")
+    write(tmp_path, "t.py", """
+        @ammtest()
+        def test(sut):
+            sut.write("brake_request", 1)
+            sut.check("pressure", 100)
+        """)
     assert run(tmp_path / "t.py", sut_vars.endpoint, tmp_path / "results") == 2
     data = outputs(tmp_path / "results")[1]
     assert data["tests"][0]["status"] == "PASS"
@@ -418,3 +426,262 @@ def test_cli_trace_reqs_complete(tmp_path, capsys):
     write(tmp_path / "t", "t.py", "@ammtest(requirements={'REQ-1': 'A'})\ndef test(sut): pass\n")
     (tmp_path / "reqs.txt").write_text("REQ-1\n")
     assert main(["trace", str(tmp_path / "t"), "--reqs", str(tmp_path / "reqs.txt")]) == 0
+
+
+# --- a test that did not really run must never pass -------------------------------
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "async def test(sut):\n    sut.check('pressure', 0)\n",
+        "def test(sut):\n    sut.check('pressure', 0)\n    yield\n",
+        "def test(sut):\n    raise SystemExit(0)\n",
+    ],
+    ids=["async", "generator", "sys.exit"],
+)
+def test_test_that_did_not_complete_is_an_error(sut_vars, tmp_path, body):
+    write(tmp_path, "_safe_state.py", SAFE_STATE, header="")
+    write(tmp_path, "t.py", "@ammtest()\n" + body)
+    assert main(["run", str(tmp_path / "t.py"), "-e", sut_vars.endpoint, "-r", str(tmp_path / "results")]) == 1
+    data = outputs(tmp_path / "results")[1]
+    assert data["tests"][0]["status"] == "ERROR"
+    assert data["final_safe_state"] == "applied"
+
+
+def test_async_safe_state_is_a_failure(sut_vars, tmp_path):
+    write(tmp_path, "_safe_state.py", "async def safe_state(sut):\n    sut.write('brake_request', 1)\n", header="")
+    write(tmp_path, "t.py", "@ammtest()\ndef test(sut): pass\n")
+    assert run(tmp_path / "t.py", sut_vars.endpoint, tmp_path / "results") == 2
+
+
+@pytest.mark.parametrize(
+    "body, match",
+    [
+        ("raise SystemExit(0)\n", "cannot import"),
+        ("@ammtest()\ndef test(sut): pass\n\n@ammtest()\ndef test(sut): pass\n", "more than one test named test"),
+        ("@ammtest()\ndef test(sut): pass\n\nalias = test\n", "more than one test named test"),
+    ],
+    ids=["exit at import", "redefined", "alias"],
+)
+def test_lost_tests_are_a_collection_error(tmp_path, body, match):
+    write(tmp_path, "t.py", body)
+    with pytest.raises(CollectionError, match=match):
+        discover(tmp_path)
+
+
+def test_helpers_with_the_same_name_are_refused(tmp_path):
+    for folder in ("s1", "s2"):
+        write(tmp_path, f"{folder}/_same_helper.py", f"FOLDER = '{folder}'\n", header="")
+        write(tmp_path, f"{folder}/t.py", "from _same_helper import FOLDER\n\n@ammtest()\ndef test(sut): pass\n")
+    with pytest.raises(CollectionError, match="'import _same_helper' should load .*s2"):
+        discover(tmp_path)
+
+
+def test_helper_shared_from_the_root_is_accepted(tmp_path):
+    write(tmp_path, "_root_helper.py", "X = 1\n", header="")
+    for folder in ("s1", "s2"):
+        write(tmp_path, f"{folder}/t.py", "from _root_helper import X\n\n@ammtest()\ndef test(sut): pass\n")
+    assert len(discover(tmp_path)) == 2
+
+
+def test_hashed_source_is_what_runs(tmp_path):
+    for text in ("OLD", "NEW"):  # same size and mtime: a cached .pyc would look valid
+        path = write(tmp_path, "t.py", f"@ammtest(description='{text}')\ndef test(sut): pass\n")
+        os.utime(path, (1e9, 1e9))
+        case = discover(path)[0]
+        assert case.meta.description == text
+        assert case.sha256 == hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def test_python_optimize_is_refused(tmp_path):
+    write(tmp_path, "t.py", "@ammtest()\ndef test(sut):\n    assert False\n")
+    done = subprocess.run([sys.executable, "-O", "-m", "ammtest", "run", str(tmp_path)], capture_output=True, text=True)
+    assert done.returncode == 2 and "removes the assert statements" in done.stderr
+
+
+# --- the run itself breaks --------------------------------------------------------
+
+
+def test_ctrl_c_during_safe_state_still_applies_it_at_the_end(sut_vars, tmp_path):
+    write(tmp_path, "_safe_state.py", """
+        calls = []
+
+        def safe_state(sut):
+            calls.append(1)
+            if len(calls) == 1:
+                raise KeyboardInterrupt
+            sut.write("brake_request", 1)
+        """, header="")
+    write(tmp_path, "t.py", "@ammtest()\ndef test(sut): pass\n")
+    assert run(tmp_path / "t.py", sut_vars.endpoint, tmp_path / "results") == 2
+    data = outputs(tmp_path / "results")[1]
+    assert data["aborted"] == "interrupted by user"
+    assert data["final_safe_state"] == "applied"
+    assert sut_vars.values["brake_request"] == 1
+
+
+@pytest.mark.parametrize("error, message", [(OSError("disk full"), "disk full"), (KeyboardInterrupt(), "interrupted")])
+def test_safe_state_is_applied_when_evidence_breaks(sut_vars, tmp_path, monkeypatch, capsys, error, message):
+    write(tmp_path, "_safe_state.py", SAFE_STATE, header="")
+    write(tmp_path, "t.py", "@ammtest()\ndef test(sut):\n    sut.write('brake_request', 0)\n")
+
+    def broken(*args):
+        raise error
+
+    monkeypatch.setattr("ammtest.evidence.write_test_result", broken)
+    assert main(["run", str(tmp_path / "t.py"), "-e", sut_vars.endpoint, "-r", str(tmp_path / "results")]) == 2
+    captured = capsys.readouterr()
+    assert "safe state APPLIED" in captured.out and message in captured.err
+    assert sut_vars.values["brake_request"] == 1
+
+
+def test_test_may_change_the_working_directory(sut_vars, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    write(tmp_path, "t.py", """
+        import os
+
+        @ammtest()
+        def test_1(sut):
+            os.chdir("..")
+            sut.check("pressure", 100)
+
+        @ammtest()
+        def test_2(sut):
+            sut.check("pressure", 100)
+        """)
+    assert run("t.py", sut_vars.endpoint) == 0
+    assert outputs(tmp_path / "results")[1]["totals"]["passed"] == 2
+
+
+def test_unusable_paths_exit_2(sut_vars, tmp_path, capsys):
+    path = write(tmp_path, "t.py", "@ammtest(requirements={'REQ-1': 'A'})\ndef test(sut): pass\n")
+    (tmp_path / "file").write_bytes(b"\xff\xfe\xff")
+    assert main(["run", str(path), "-e", sut_vars.endpoint, "-r", str(tmp_path / "file")]) == 2
+    assert main(["trace", str(path), "--reqs", str(tmp_path)]) == 2  # a folder
+    assert main(["trace", str(path), "--reqs", str(tmp_path / "file")]) == 2  # not UTF-8
+    assert "cannot read requirements file" in capsys.readouterr().err
+
+
+# --- the evidence proves what it claims -------------------------------------------
+
+
+@pytest.mark.parametrize("body", ["pass", "assert sut.read('pressure') == 100"])
+def test_test_without_checks_is_an_error(sut_vars, tmp_path, body):
+    write(tmp_path, "t.py", f"@ammtest()\ndef test(sut):\n    {body}\n")
+    assert run(tmp_path, sut_vars.endpoint, tmp_path / "results") == 1
+    run_dir, data = outputs(tmp_path / "results")
+    assert data["tests"][0]["status"] == "ERROR"
+    assert "made no checks" in (run_dir / "t.test.txt").read_text()
+
+
+def test_helper_files_are_identified(sut_vars, tmp_path):
+    tests = tmp_path / "tests"
+    write(tests, "_direct.py", "import json\nimport pynng\nfrom _pkg.sub import Y\n", header="")
+    write(tests, "_pkg/__init__.py", "", header="")
+    write(tests, "_pkg/sub.py", "from .deep import Y\n", header="")
+    write(tests, "_pkg/deep.py", "Y = 1\n", header="")
+    write(tests, "_lazy.py", "Z = 1\n", header="")
+    write(tests, "_for_safe_state.py", "", header="")
+    write(tests, "_unused.py", "", header="")
+    write(tests, "_safe_state.py", "import _for_safe_state\n" + SAFE_STATE, header="")
+    write(tests, "t.py", """
+        import _direct
+
+        @ammtest()
+        def test(sut):
+            from _lazy import Z
+            sut.check("pressure", 100)
+        """)
+    assert run(tests, sut_vars.endpoint, tmp_path / "results") == 0
+    run_dir, data = outputs(tmp_path / "results")
+    helpers = {h["file"].replace("\\", "/").split("/tests/")[1]: h["sha256"] for h in data["tests"][0]["helpers"]}
+    assert set(helpers) == {"_direct.py", "_pkg/__init__.py", "_pkg/sub.py", "_pkg/deep.py", "_lazy.py",
+                            "_for_safe_state.py"}  # no standard library, no installed packages
+    assert helpers["_pkg/deep.py"] == hashlib.sha256((tests / "_pkg" / "deep.py").read_bytes()).hexdigest()
+    assert helpers["_pkg/deep.py"] in (run_dir / "t.test.txt").read_text()
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git not installed")
+def test_uncommitted_helper_is_flagged(sut_vars, tmp_path, capsys):
+    repo = tmp_path / "repo"
+    write(repo, "_git_helper.py", "X = 100\n", header="")
+    write(repo, "t.py", "from _git_helper import X\n\n@ammtest()\ndef test(sut):\n    sut.check('pressure', X)\n")
+    git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+    for args in (["init", "-q"], ["add", "."], ["commit", "-q", "-m", "test"]):
+        subprocess.run([*git, *args], check=True)
+    write(repo, "_git_helper.py", "X = 100  # local edit\n", header="")
+
+    assert run(repo, sut_vars.endpoint, tmp_path / "results") == 0
+    run_dir, data = outputs(tmp_path / "results")
+    assert data["tests"][0]["git"]["committed"] is True
+    assert [f.endswith("_git_helper.py") for f in data["uncommitted_files"]] == [True]
+    assert "_git_helper.py  (UNCOMMITTED CHANGES)" in (run_dir / "t.test.txt").read_text()
+    assert "Warning: uncommitted changes in" in capsys.readouterr().out
+
+
+def test_sut_identification(sut_vars, tmp_path, suite, monkeypatch):
+    args = ["run", str(suite / "TC_001.py"), "-e", sut_vars.endpoint, "-r"]
+    assert main([*args, str(tmp_path / "r1"), "--sut", "brake-ecu 1.4.2"]) == 0
+    run_dir, data = outputs(tmp_path / "r1")
+    assert data["sut"] == "brake-ecu 1.4.2"
+    for name in ("TC_001.test_brake.txt", "summary.txt"):
+        assert "SUT:            brake-ecu 1.4.2" in (run_dir / name).read_text()
+    monkeypatch.setenv("AMMTEST_SUT", "from env")
+    assert main([*args, str(tmp_path / "r2")]) == 0
+    assert outputs(tmp_path / "r2")[1]["sut"] == "from env"
+    monkeypatch.delenv("AMMTEST_SUT")
+    assert main([*args, str(tmp_path / "r3")]) == 0
+    run_dir, data = outputs(tmp_path / "r3")
+    assert data["sut"] is None and "(not identified" in (run_dir / "summary.txt").read_text()
+
+
+def test_requirement_verdicts(sut_vars, tmp_path):
+    write(tmp_path, "t.py", """
+        @ammtest(requirements={"R-ok": "A", "R-mixed": "A"})
+        def test_1(sut):
+            sut.check("pressure", 100)
+
+        @ammtest(requirements={"R-mixed": "A"})
+        def test_2(sut):
+            sut.check("pressure", 0)
+
+        @ammtest(requirements={"R-error": "A"})
+        def test_3(sut):
+            raise KeyboardInterrupt
+
+        @ammtest(requirements={"R-ok-late": "A", "R-mixed": "A"})
+        def test_4(sut):
+            sut.check("pressure", 100)
+        """)
+    assert run(tmp_path, sut_vars.endpoint, tmp_path / "results") == 2
+    run_dir, data = outputs(tmp_path / "results")
+    assert {r: v["status"] for r, v in data["requirements"].items()} == {
+        "R-ok": "PASS", "R-mixed": "FAIL", "R-error": "ERROR", "R-ok-late": "NOT RUN"}
+    assert data["requirements"]["R-mixed"]["tests"] == ["t.py::test_1", "t.py::test_2", "t.py::test_4"]
+    assert "  FAIL     R-mixed  <- t.py::test_1, " in (run_dir / "summary.txt").read_text()
+
+
+def test_verify(sut_vars, tmp_path, suite, capsys):
+    write(suite, "_safe_state.py", SAFE_STATE, header="")
+    assert run(suite, sut_vars.endpoint, tmp_path / "results") == 1
+    run_dir, _ = outputs(tmp_path / "results")
+    digest = hashlib.sha256((run_dir / "results.json").read_bytes()).hexdigest()
+    assert f"SHA-256 of results.json: {digest}" in capsys.readouterr().out
+    assert main(["verify", str(run_dir)]) == 0
+    assert digest in capsys.readouterr().out
+
+    report = run_dir / "sub" / "TC_002.test_fails.txt"
+    report.write_text(report.read_text().replace("FAIL", "PASS"))
+    (run_dir / "safe_state.txt").write_text("edited")
+    (run_dir / "TC_001.test_brake.txt").unlink()
+    (run_dir / "TC_009.test_extra.txt").write_text("forged")
+    assert main(["verify", str(run_dir)]) == 1
+    out = capsys.readouterr().out
+    for line in ("modified: sub/TC_002.test_fails.txt", "modified: safe_state.txt", "missing: TC_001.test_brake.txt",
+                 "not part of the run: TC_009.test_extra.txt", "4 problem(s)"):
+        assert line in out
+
+    (run_dir / "results.json").write_text("{}")
+    assert main(["verify", str(run_dir)]) == 1
+    assert main(["verify", str(tmp_path / "nowhere")]) == 2

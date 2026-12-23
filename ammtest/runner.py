@@ -1,486 +1,148 @@
-"""Discovery, execution and evidence reports.
+"""Execution: run every collected test, keep the SUT in safe state, write the evidence.
 
 Exit codes: 0 all tests passed, 1 a test failed or errored, 2 the run could not
 be completed (collection error, no tests, ammio unreachable or lost, safe state
 failed, Ctrl+C).
 """
 
-import getpass
-import hashlib
-import importlib.util
 import inspect
-import json
+import io
 import os
-import platform
-import re
-import socket
-import subprocess
 import sys
 import time
-import traceback
 from collections.abc import Callable
-from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-from . import __version__
+from . import evidence
 from .client import AmmioClient, AmmioConnectionError, AmmioError
-from .decorator import META_ATTR, Metadata
-from .sut import DEFAULT_MAX_AGE, Failure, Sut
+from .discovery import Case, CollectionError, SafeState, discover
+from .evidence import Logger, Out, Outcome, Term, format_exception, last_line
+from .sut import DEFAULT_MAX_AGE, Sut, require_nonneg
 
 EXIT_PASS, EXIT_FAIL, EXIT_ERROR = 0, 1, 2
-SAFE_STATE_FILE = "_safe_state.py"
-_W = 80
-_PKG_DIR = Path(__file__).resolve().parent
+_INTERRUPTED = "interrupted by user"
 
 
-class CollectionError(Exception):
-    """Tests could not be collected; nothing is run."""
+def _call(func: Callable, sut: Sut) -> None:
+    """Call a test or safe_state function, making sure its body really ran."""
+    result = func(sut)
+    if inspect.iscoroutine(result) or inspect.isgenerator(result) or inspect.isasyncgen(result):
+        if not inspect.isasyncgen(result):
+            result.close()
+        raise TypeError(f"{func.__name__} did not run: it must be a plain function, without async or yield")
 
 
-# --- discovery ---------------------------------------------------------------
-
-
-@dataclass(frozen=True)
-class SafeState:
-    path: Path
-    func: Callable
-    sha256: str
-
-
-@dataclass(frozen=True)
-class Case:
-    id: str  # "sub/TC_001.py::test_brake"
-    rel: Path  # file path relative to the tests root
-    path: Path  # absolute file path
-    func: Callable
-    meta: Metadata
-    sha256: str  # of the test file, as executed
-    safe_state: SafeState | None
-
-
-def discover(path: str | Path) -> list[Case]:
-    """Collect every @ammtest function under `path`: a file, a folder, or `file::test_name`.
-
-    In folders, files and folders whose name starts with "." or "_" are skipped
-    (use `_helpers.py` for shared code). Files are taken in sorted order,
-    tests in definition order. Each test gets the nearest `_safe_state.py`
-    found in its folder or any parent folder.
-    """
-    path, name = str(path), None
-    if "::" in path:
-        path, name = path.rsplit("::", 1)
-    root_path = Path(path).resolve()
-    if not root_path.exists():
-        raise CollectionError(f"path not found: {root_path}")
-    root = root_path if root_path.is_dir() else root_path.parent
-    if root_path.is_file():
-        files = [root_path]
-    else:
-        files = sorted(
-            (f for f in root_path.rglob("*.py")
-             if not any(part.startswith((".", "_")) for part in f.relative_to(root).parts)),
-            key=lambda f: f.relative_to(root).parts,  # same order on every OS (Windows paths sort caseless)
-        )
-    safe_states: dict[Path, SafeState | None] = {}
-    cases = []
-    for file in files:
-        cases += _collect(file, root, safe_states)
-    if name is not None:
-        cases = [c for c in cases if c.func.__name__ == name]
-        if not cases:
-            raise CollectionError(f"no @ammtest test named {name!r} in {path}")
-    return cases
-
-
-def _load_module(file: Path, label: str):
-    name = "ammtest_suite_" + re.sub(r"\W", "_", label)
-    spec = importlib.util.spec_from_file_location(name, file)
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
-    try:
-        spec.loader.exec_module(module)
-    except Exception as e:
-        sys.modules.pop(name, None)
-        raise CollectionError(f"cannot import {label}:\n{''.join(traceback.format_exception(e))}") from e
-    return module
-
-
-def _collect(file: Path, root: Path, safe_states: dict) -> list[Case]:
-    rel = file.relative_to(root)
-    for folder in (str(root), str(file.parent)):  # lets tests import their helpers
-        if folder not in sys.path:
-            sys.path.insert(0, folder)
-    digest = hashlib.sha256(file.read_bytes()).hexdigest()
-    module = _load_module(file, rel.with_suffix("").as_posix())
-    safe_state = _find_safe_state(file.parent, safe_states)
-
-    cases = []
-    for obj in vars(module).values():
-        meta = getattr(obj, META_ATTR, None)
-        if not (inspect.isfunction(obj) and isinstance(meta, Metadata) and obj.__module__ == module.__name__):
-            continue
-        case_id = f"{rel.as_posix()}::{obj.__name__}"
-        nparams = len(inspect.signature(obj).parameters)
-        if nparams != 1:
-            raise CollectionError(f"{case_id}: a test takes exactly one argument (sut), it takes {nparams}")
-        cases.append(Case(case_id, rel, file, obj, meta, digest, safe_state))
-    return cases
-
-
-def _find_safe_state(folder: Path, cache: dict) -> SafeState | None:
-    if folder in cache:
-        return cache[folder]
-    file = folder / SAFE_STATE_FILE
-    if file.is_file():
-        digest = hashlib.sha256(file.read_bytes()).hexdigest()
-        module = _load_module(file, f"safe_state_{digest[:12]}")
-        func = getattr(module, "safe_state", None)
-        if not inspect.isfunction(func) or len(inspect.signature(func).parameters) != 1:
-            raise CollectionError(f"{file}: must define a function `safe_state(sut)`")
-        found = SafeState(file, func, digest)
-    elif folder.parent != folder:
-        found = _find_safe_state(folder.parent, cache)
-    else:
-        found = None
-    cache[folder] = found
-    return found
-
-
-# --- environment ---------------------------------------------------------------
-
-
-def _context(endpoint: str, max_age: float) -> dict:
-    try:
-        user = getpass.getuser()
-    except Exception:
-        user = "unknown"
-    return {
-        "ammtest": __version__,
-        "python": platform.python_version(),
-        "platform": platform.platform(),
-        "user": user,
-        "host": socket.gethostname(),
-        "endpoint": endpoint,
-        "max_value_age_s": max_age,
-    }
-
-
-def git_state(file: Path) -> dict | None:
-    """{"commit": HEAD, "committed": file is tracked and identical to HEAD}, or None outside git."""
-    def git(*args):
-        return subprocess.run(["git", "-C", str(file.parent), *args], capture_output=True, text=True, timeout=10)
-
-    try:
-        head = git("rev-parse", "HEAD")
-        if head.returncode != 0:
-            return None
-        tracked = git("ls-files", "--error-unmatch", "--", file.name).returncode == 0
-        committed = tracked and git("diff", "--quiet", "HEAD", "--", file.name).returncode == 0
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    return {"commit": head.stdout.strip(), "committed": committed}
-
-
-def _git_text(state: dict | None) -> str:
-    if state is None:
-        return "(not under git)"
-    return f"{state['commit']}  " + ("(committed)" if state["committed"] else "(UNCOMMITTED CHANGES)")
-
-
-def _shown(path: Path) -> str:
-    try:
-        return os.path.relpath(path)
-    except ValueError:  # other drive on Windows
-        return str(path)
-
-
-def _sha256_file(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
-
-
-# --- output ------------------------------------------------------------------
-
-
-class _C:
-    RESET, BOLD, DIM = "\033[0m", "\033[1m", "\033[2m"
-    GREEN, RED, YELLOW = "\033[92m", "\033[91m", "\033[93m"
-
-
-_STYLES = {
-    "pass": _C.GREEN,
-    "fail": _C.RED,
-    "warn": _C.YELLOW,
-    "PASS": _C.GREEN + _C.BOLD,
-    "FAIL": _C.RED + _C.BOLD,
-    "ERROR": _C.YELLOW + _C.BOLD,
-    "bold": _C.BOLD,
-    "dim": _C.DIM,
-}
-
-
-class _Term:
-    def __init__(self, color: bool):
-        self.color = color
-
-    def write(self, text: str = "", style: str = "", end: str = "\n") -> None:
-        if self.color and style:
-            text = f"{_STYLES[style]}{text}{_C.RESET}"
-        print(text, end=end, flush=True)
-
-
-class _Out:
-    """One report file; every line can also be echoed live to the terminal (verbose)."""
-
-    def __init__(self, file, echo: _Term | None):
-        self.file = file
-        self.echo = echo
-
-    def line(self, text: str = "", style: str = "") -> None:
-        self.file.write(text + "\n")
-        self.file.flush()
-        if self.echo:
-            self.echo.write(text, style)
-
-    def section(self, title: str, style: str = "bold") -> None:
-        self.line()
-        self.line(f"--- {title} ---", style)
-        self.line()
-
-
-class _Logger:
-    """Timestamped log lines: wall clock + seconds since `restart()`."""
-
-    def __init__(self, out: _Out):
-        self.out = out
-        self.t0 = time.monotonic()
-
-    def restart(self) -> None:
-        self.t0 = time.monotonic()
-
-    def __call__(self, text: str, style: str = "") -> None:
-        stamp = datetime.now().strftime("%H:%M:%S.%f")[:-3]
-        elapsed = f"+{time.monotonic() - self.t0:.3f}s"
-        self.out.line(f"{stamp} {elapsed:>10}  {text}", style)
-
-
-def _kv(label: str, value: object) -> str:
-    return f"  {label + ':':<16}{value}"
-
-
-def _req_lines(reqs: dict[str, str]) -> list[str]:
-    if not reqs:
-        return [_kv("Requirements", "(none)")]
-    width = max(map(len, reqs))
-    lines = [f"{req:<{width}}  [{baseline or '-'}]" for req, baseline in reqs.items()]
-    return [_kv("Requirements", lines[0])] + [" " * 18 + line for line in lines[1:]]
-
-
-def _ctx_lines(ctx: dict, started: datetime) -> list[str]:
-    return [
-        _kv("Started", started.strftime("%Y-%m-%d %H:%M:%S")),
-        _kv("Executed by", ctx["user"]),
-        _kv("Host", ctx["host"]),
-        _kv("Endpoint", ctx["endpoint"]),
-        _kv("Max value age", _max_age_text(ctx["max_value_age_s"])),
-        _kv("Tool", f"ammtest {ctx['ammtest']}, Python {ctx['python']}, {ctx['platform']}"),
-    ]
-
-
-def _max_age_text(max_age: float) -> str:
-    return f"{max_age}s (older SUT outputs are an ERROR)" if max_age else "not checked"
-
-
-def _format_exception(e: BaseException) -> str:
-    """Traceback showing only user code: ammtest's own frames are dropped."""
-    top = traceback.TracebackException.from_exception(e)
-    te, seen = top, set()
-    while te is not None and id(te) not in seen:  # also the chained causes
-        seen.add(id(te))
-        frames = [f for f in te.stack if Path(f.filename).resolve().parent != _PKG_DIR]
-        te.stack = traceback.StackSummary.from_list(frames)
-        te = te.__cause__ or te.__context__
-    return "".join(top.format()).rstrip()
-
-
-def _last_line(text: str) -> str:
-    return text.strip().splitlines()[-1] if text.strip() else text
-
-
-# --- execution ---------------------------------------------------------------
-
-
-@dataclass
-class _Outcome:
-    case: Case
-    status: str  # PASS | FAIL | ERROR
-    started: datetime
-    duration: float
-    checks_passed: int
-    checks_failed: int
-    failures: list[Failure]
-    error: str | None
-    report: Path  # relative to the run folder
-    abort: str | None = None  # why the run stops after this test
-    abort_kind: str | None = None  # "connection" | "safe_state" | "interrupt"
-
-
-def _apply_safe_state(safe_state: SafeState, client: AmmioClient, log: _Logger, max_age: float) -> str | None:
+def _apply_safe_state(safe_state: SafeState, client: AmmioClient, log: Logger, max_age: float) -> str | None:
     """Run safe_state(sut). Returns None on success, else what went wrong."""
     log.restart()
     sut = Sut(client, log, max_age)
     try:
-        safe_state.func(sut)
+        _call(safe_state.func, sut)
     except KeyboardInterrupt:
-        return "interrupted by user"
-    except Exception as e:
-        return _format_exception(e)
+        return _INTERRUPTED
+    except BaseException as e:  # also sys.exit()
+        return format_exception(e)
     if sut.failures:
         return f"{len(sut.failures)} check(s) failed: " + "; ".join(f.message for f in sut.failures)
     return None
 
 
-def _run_one(case: Case, client: AmmioClient, run_dir: Path, ctx: dict, git: dict | None,
-             term: _Term, verbose: bool) -> _Outcome:
-    rel_report = case.rel.parent / f"{case.rel.stem}.{case.func.__name__}.txt"
-    report = run_dir / rel_report
+def _execute(outcome: Outcome, client: AmmioClient, sut: Sut, out: Out, log: Logger) -> None:
+    """Safe state, initial snapshot and the test itself; what happened is stored in `outcome`."""
+    case = outcome.case
+    if case.safe_state:
+        out.section("SAFE STATE")
+        problem = _apply_safe_state(case.safe_state, client, log, sut.max_age)
+        if problem == _INTERRUPTED:  # the safe state itself is fine: it is applied at the end of the run
+            outcome.status, outcome.error = "ERROR", "interrupted by user during the safe state, test not run"
+            outcome.abort = _INTERRUPTED
+            return
+        if problem:
+            outcome.status, outcome.error = "ERROR", f"safe state failed, test not run:\n{problem}"
+            outcome.abort = f"safe state failed before {case.id}: {last_line(problem)}"
+            outcome.unsafe = "safe state failed"
+            return
+
+    try:
+        evidence.write_snapshot(out, sut._snapshot())
+        out.section("LOG")
+        log.restart()
+        t0 = time.monotonic()
+        try:
+            _call(case.func, sut)
+        finally:
+            outcome.duration = time.monotonic() - t0
+        if sut.failures:
+            outcome.status = "FAIL"
+        elif not sut.passed:
+            outcome.status = "ERROR"
+            outcome.error = "the test made no checks, so it verified nothing (a plain assert leaves no evidence)"
+    except AssertionError as e:
+        outcome.status, outcome.error = "FAIL", format_exception(e)
+    except AmmioConnectionError as e:
+        outcome.status, outcome.error = "ERROR", format_exception(e)
+        outcome.abort, outcome.unsafe = f"connection to ammio lost: {e}", "connection lost"
+    except KeyboardInterrupt:
+        outcome.status, outcome.error = "ERROR", _INTERRUPTED
+        outcome.abort = _INTERRUPTED
+    except BaseException as e:  # also sys.exit(): it must not end the run, let alone with exit code 0
+        outcome.status, outcome.error = "ERROR", format_exception(e)
+
+
+def _run_one(case: Case, client: AmmioClient, run_dir: Path, ctx: dict, git: dict[Path, dict | None],
+             term: Term, verbose: bool) -> Outcome:
+    outcome = Outcome(case, datetime.now(), case.rel.parent / f"{case.rel.stem}.{case.func.__name__}.txt")
+    report = run_dir / outcome.report
     report.parent.mkdir(parents=True, exist_ok=True)
-    started = datetime.now()
     if not verbose:
         term.write(f"{case.id} ... ", end="")
 
     with report.open("w", encoding="utf-8") as f:
-        out = _Out(f, term if verbose else None)
-        sep, dash = "=" * _W, "-" * _W
-        out.line(sep, "dim")
-        out.line(f"{'AMMTEST EXECUTION REPORT':^{_W}}".rstrip(), "bold")
-        out.line(sep, "dim")
-        out.line(_kv("Test", case.id))
-        out.line(_kv("Description", case.meta.description or "(none)"))
-        for line in _req_lines(case.meta.requirements):
-            out.line(line)
-        out.line(_kv("File SHA-256", case.sha256))
-        out.line(_kv("Git", _git_text(git)))
-        if case.safe_state:
-            out.line(_kv("Safe state", _shown(case.safe_state.path)))
-            out.line(_kv("Safe state SHA", case.safe_state.sha256))
-        else:
-            out.line(_kv("Safe state", "(none)"))
-        out.line(dash, "dim")
-        for line in _ctx_lines(ctx, started):
-            out.line(line)
-        out.line(sep, "dim")
-
-        log = _Logger(out)
+        out = Out(f, term if verbose else None)
+        evidence.write_test_header(out, case, git, ctx, outcome.started)
+        log = Logger(out)
         sut = Sut(client, log, ctx["max_value_age_s"])
-        status, error, abort, abort_kind = "PASS", None, None, None
-        duration = 0.0
-
-        if case.safe_state:
-            out.section("SAFE STATE")
-            problem = _apply_safe_state(case.safe_state, client, log, ctx["max_value_age_s"])
-            if problem:
-                status, error = "ERROR", f"safe state failed, test not run:\n{problem}"
-                abort, abort_kind = f"safe state failed before {case.id}: {_last_line(problem)}", "safe_state"
-
-        if not abort:
-            try:
-                out.section("INITIAL STATE")
-                snapshot = sut._snapshot()
-                widths = [max(len(row[i]) for row in snapshot) for i in range(4)] if snapshot else [0] * 4
-                for row in snapshot:
-                    cells = "  ".join(f"{cell:<{w}}" for cell, w in zip(row, widths + [0]))
-                    out.line(f"  {cells}".rstrip(), "warn" if row[4].startswith(("STALE", "NEVER")) else "")
-                out.section("LOG")
-                log.restart()
-                t0 = time.monotonic()
-                try:
-                    case.func(sut)
-                finally:
-                    duration = time.monotonic() - t0
-            except AssertionError as e:
-                status, error = "FAIL", _format_exception(e)
-            except AmmioConnectionError as e:
-                status, error = "ERROR", _format_exception(e)
-                abort, abort_kind = f"connection to ammio lost: {e}", "connection"
-            except KeyboardInterrupt:
-                status, error = "ERROR", "interrupted by user"
-                abort, abort_kind = "interrupted by user", "interrupt"
-            except Exception as e:
-                status, error = "ERROR", _format_exception(e)
-            if status == "PASS" and sut.failures:
-                status = "FAIL"
-
-        out.section("RESULT")
-        out.line(_kv("Status", status), status)
-        out.line(_kv("Duration", f"{duration:.3f}s"))
-        out.line(_kv("Checks", f"{sut.passed} passed, {len(sut.failures)} failed"))
-        _write_failures(out, sut.failures)
-        if error:
-            out.section("EXCEPTION", "fail")
-            for line in error.splitlines():
-                out.line(line, "fail")
-        out.line(sep, "dim")
-        out.line()
+        _execute(outcome, client, sut, out, log)
+        outcome.checks_passed, outcome.failures = sut.passed, sut.failures
+        evidence.write_test_result(out, outcome)
 
     if not verbose:
-        term.write(f"{status} ({duration:.3f}s)", status)
-        if status != "PASS":
-            for fail in sut.failures:
-                term.write(f"    {fail.message}", "fail")
-                term.write(f"      {fail.file}:{fail.line}  {fail.source}", "dim")
-            if error:
-                for line in error.splitlines():
-                    term.write(f"    {line}", "fail")
-    return _Outcome(case, status, started, duration, sut.passed, len(sut.failures), sut.failures,
-                    error, rel_report, abort, abort_kind)
-
-
-def _write_failures(out: _Out, failures: list[Failure]) -> None:
-    if not failures:
-        return
-    out.section("CHECK FAILURES", "fail")
-    for i, fail in enumerate(failures, 1):
-        out.line(f"  [{i}] {fail.message}", "fail")
-        out.line(f"      {fail.file}:{fail.line}  {fail.source}", "fail")
+        evidence.print_test_result(term, outcome)
+    return outcome
 
 
 def _final_safe_state(safe_state: SafeState, client: AmmioClient, run_dir: Path, ctx: dict,
-                      term: _Term, verbose: bool) -> str:
+                      git: dict[Path, dict | None], term: Term, verbose: bool) -> str:
     """Leave the SUT in safe state at the end of the run; logged to safe_state.txt."""
     if not verbose:
         term.write("safe state (end of run) ... ", end="")
-    with (run_dir / "safe_state.txt").open("w", encoding="utf-8") as f:
-        out = _Out(f, term if verbose else None)
-        sep = "=" * _W
-        out.line(sep, "dim")
-        out.line(f"{'AMMTEST SAFE STATE (END OF RUN)':^{_W}}".rstrip(), "bold")
-        out.line(sep, "dim")
-        out.line(_kv("Safe state", _shown(safe_state.path)))
-        out.line(_kv("Safe state SHA", safe_state.sha256))
-        for line in _ctx_lines(ctx, datetime.now()):
-            out.line(line)
-        out.line(sep, "dim")
+    with (run_dir / evidence.SAFE_STATE_REPORT).open("w", encoding="utf-8") as f:
+        out = Out(f, term if verbose else None)
+        evidence.write_safe_state_header(out, safe_state, git, ctx)
         out.section("LOG")
-        problem = _apply_safe_state(safe_state, client, _Logger(out), ctx["max_value_age_s"])
-        result = "applied" if problem is None else f"FAILED: {_last_line(problem)}"
-        out.section("RESULT")
-        out.line(_kv("Status", "APPLIED" if problem is None else "FAILED"), "PASS" if problem is None else "ERROR")
-        if problem:
-            for line in problem.splitlines():
-                out.line(line, "fail")
-        out.line(sep, "dim")
+        problem = _apply_safe_state(safe_state, client, Logger(out), ctx["max_value_age_s"])
+        evidence.write_safe_state_result(out, problem)
     if not verbose:
-        term.write("APPLIED" if problem is None else "FAILED", "PASS" if problem is None else "ERROR")
-    return result
+        term.write("FAILED" if problem else "APPLIED", "ERROR" if problem else "PASS")
+    return f"FAILED: {last_line(problem)}" if problem else "applied"
+
+
+def _emergency_safe_state(safe_state: SafeState, client: AmmioClient, max_age: float, term: Term) -> None:
+    """Safe state when the run itself breaks (e.g. disk full): logged to the terminal only."""
+    term.write("\nrun interrupted, applying safe state", "ERROR")
+    problem = _apply_safe_state(safe_state, client, Logger(Out(io.StringIO(), term)), max_age)
+    term.write(f"safe state FAILED: {last_line(problem)}" if problem else "safe state APPLIED",
+               "ERROR" if problem else "PASS")
 
 
 def _new_run_dir(results: Path, now: datetime) -> Path:
+    results.mkdir(parents=True, exist_ok=True)
     base = results / now.strftime("%Y-%m-%d_%H-%M-%S")
     candidate, n = base, 1
     while True:
         try:
-            candidate.mkdir(parents=True)
+            candidate.mkdir()
             return candidate
         except FileExistsError:
             n += 1
@@ -488,148 +150,50 @@ def _new_run_dir(results: Path, now: datetime) -> Path:
 
 
 def run(path: str | Path, endpoint: str, results: str | Path = "results", verbose: bool = False,
-        max_age: float = DEFAULT_MAX_AGE) -> int:
-    """Discover and run every test under `path`. Returns the process exit code."""
+        max_age: float = DEFAULT_MAX_AGE, sut_id: str | None = None) -> int:
+    """Discover and run every test under `path`. Returns the process exit code.
+
+    `sut_id` is free text identifying the SUT under test (version, build, serial number).
+    """
+    if sys.flags.optimize:
+        raise CollectionError("python -O (PYTHONOPTIMIZE) removes the assert statements of the tests: run without it")
+    try:
+        require_nonneg(max_age=max_age)
+    except ValueError as e:
+        raise CollectionError(str(e)) from None
     cases = discover(path)
     if not cases:
         raise CollectionError(f"no @ammtest tests found in {path}")
 
-    if not isinstance(max_age, (int, float)) or max_age < 0:
-        raise CollectionError(f"max age must be a number of seconds >= 0, got {max_age!r}")
-    ctx = _context(endpoint, max_age)
-    term = _Term(sys.stdout.isatty() and "NO_COLOR" not in os.environ)
-    files = {c.path for c in cases} | {c.safe_state.path for c in cases if c.safe_state}
-    git = {f: git_state(f) for f in files}
+    ctx = evidence.run_context(endpoint, max_age, sut_id)
+    term = Term(sys.stdout.isatty() and "NO_COLOR" not in os.environ)
+    git = {f: evidence.git_state(f) for f in set().union(*(c.files for c in cases))}
     started = datetime.now()
-    outcomes: list[_Outcome] = []
-    aborted, final_safe_state = None, None
+    outcomes: list[Outcome] = []
+    final_safe_state = None
 
     with AmmioClient(endpoint) as client:
         if not client.list_vars():
             raise AmmioError(f"ammio at {endpoint} exposes no variables: is it fully initialized?")
-        run_dir = _new_run_dir(Path(results), started)
-        for case in cases:
-            outcome = _run_one(case, client, run_dir, ctx, git[case.path], term, verbose)
-            outcomes.append(outcome)
-            if outcome.abort:
-                aborted = outcome.abort
-                break
+        shown_dir = _new_run_dir(Path(results), started)
+        run_dir = shown_dir.absolute()  # a test may change the working directory
+        try:
+            for case in cases:
+                outcomes.append(_run_one(case, client, run_dir, ctx, git, term, verbose))
+                if outcomes[-1].abort:
+                    break
+            last = outcomes[-1]
+            if last.unsafe and case.safe_state:
+                final_safe_state = f"NOT APPLIED: {last.unsafe}"
+            elif case.safe_state:
+                final_safe_state = _final_safe_state(case.safe_state, client, run_dir, ctx, git, term, verbose)
+        except BaseException:  # not a test error: evidence not writable, or Ctrl+C outside a test
+            if case.safe_state:
+                _emergency_safe_state(case.safe_state, client, max_age, term)
+            raise
 
-        last = outcomes[-1]
-        if last.case.safe_state:
-            if last.abort_kind in ("connection", "safe_state"):
-                final_safe_state = "NOT APPLIED: " + ("connection lost" if last.abort_kind == "connection"
-                                                      else "safe state failed")
-            else:
-                final_safe_state = _final_safe_state(last.case.safe_state, client, run_dir, ctx, term, verbose)
-
-    not_run = [c.id for c in cases[len(outcomes):]]
-    uncommitted = sorted(_shown(f) for f, state in git.items() if state is not None and not state["committed"])
-    safe_ok = final_safe_state is None or final_safe_state == "applied"
-    overall = "ERROR" if aborted or not safe_ok else (
-        "PASS" if all(o.status == "PASS" for o in outcomes) else "FAIL")
-
-    summary = {
-        **ctx,
-        "started": started.isoformat(timespec="seconds"),
-        "finished": datetime.now().isoformat(timespec="seconds"),
-        "status": overall,
-        "aborted": aborted,
-        "final_safe_state": final_safe_state,
-        "uncommitted_files": uncommitted,
-        "totals": _totals(outcomes, not_run),
-        "tests": [_test_json(o, run_dir, git[o.case.path]) for o in outcomes],
-        "not_run": not_run,
-    }
-    _write_summary(run_dir, summary)
-    _print_summary(term, run_dir, summary)
-
-    if overall == "ERROR":
-        return EXIT_ERROR
-    return EXIT_PASS if overall == "PASS" else EXIT_FAIL
-
-
-# --- summary -----------------------------------------------------------------
-
-
-def _totals(outcomes: list[_Outcome], not_run: list[str]) -> dict:
-    count = lambda s: sum(o.status == s for o in outcomes)  # noqa: E731
-    return {
-        "tests": len(outcomes) + len(not_run),
-        "passed": count("PASS"),
-        "failed": count("FAIL"),
-        "errors": count("ERROR"),
-        "not_run": len(not_run),
-    }
-
-
-def _test_json(o: _Outcome, run_dir: Path, git: dict | None) -> dict:
-    ss = o.case.safe_state
-    return {
-        "id": o.case.id,
-        "status": o.status,
-        "description": o.case.meta.description,
-        "requirements": o.case.meta.requirements,
-        "file_sha256": o.case.sha256,
-        "git": git,
-        "safe_state": None if ss is None else {"file": _shown(ss.path), "sha256": ss.sha256},
-        "started": o.started.isoformat(timespec="milliseconds"),
-        "duration_s": round(o.duration, 3),
-        "checks_passed": o.checks_passed,
-        "checks_failed": o.checks_failed,
-        "report": o.report.as_posix(),
-        "report_sha256": _sha256_file(run_dir / o.report),
-    }
-
-
-def _write_summary(run_dir: Path, s: dict) -> None:
-    (run_dir / "results.json").write_text(json.dumps(s, indent=2) + "\n", encoding="utf-8")
-
-    sep, dash = "=" * _W, "-" * _W
-    commits = sorted({t["git"]["commit"] for t in s["tests"] if t["git"]})
-    lines = [
-        sep,
-        f"{'AMMTEST RUN SUMMARY':^{_W}}".rstrip(),
-        sep,
-        _kv("Started", s["started"].replace("T", " ")),
-        _kv("Finished", s["finished"].replace("T", " ")),
-        _kv("Executed by", s["user"]),
-        _kv("Host", s["host"]),
-        _kv("Endpoint", s["endpoint"]),
-        _kv("Max value age", _max_age_text(s["max_value_age_s"])),
-        _kv("Tool", f"ammtest {s['ammtest']}, Python {s['python']}, {s['platform']}"),
-        _kv("Git", ", ".join(commits) or "(not under git)"),
-        dash,
-    ]
-    lines += [f"  {t['status']:<7}{t['duration_s']:8.3f}s  {t['id']}" for t in s["tests"]]
-    lines += [f"  {'NOT RUN':<7}{'':>9}  {case_id}" for case_id in s["not_run"]]
-    lines += [dash, _kv("Status", s["status"])]
-    lines += [_kv(k.replace("_", " ").capitalize(), v) for k, v in s["totals"].items()]
-    if s["final_safe_state"]:
-        lines.append(_kv("Safe state", f"{s['final_safe_state']} (end of run)"))
-    if s["aborted"]:
-        lines.append(_kv("Aborted", s["aborted"]))
-    if s["uncommitted_files"]:
-        lines.append(_kv("Uncommitted", s["uncommitted_files"][0]))
-        lines += [" " * 18 + f for f in s["uncommitted_files"][1:]]
-    lines.append(sep)
-    (run_dir / "summary.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
-
-
-def _print_summary(term: _Term, run_dir: Path, s: dict) -> None:
-    t = s["totals"]
-    term.write("-" * 60, "dim")
-    for case_id in s["not_run"]:
-        term.write(f"NOT RUN  {case_id}", "dim")
-    text = f"{t['tests']} tests: {t['passed']} passed, {t['failed']} failed, {t['errors']} errors"
-    if t["not_run"]:
-        text += f", {t['not_run']} not run"
-    term.write(text, "PASS" if t["passed"] == t["tests"] else "FAIL")
-    if s["final_safe_state"]:
-        term.write(f"Safe state (end of run): {s['final_safe_state']}",
-                   "dim" if s["final_safe_state"] == "applied" else "ERROR")
-    if s["aborted"]:
-        term.write(f"Run aborted: {s['aborted']}", "ERROR")
-    if s["uncommitted_files"]:
-        term.write(f"Warning: uncommitted changes in {', '.join(s['uncommitted_files'])}", "warn")
-    term.write(f"Results: {run_dir}", "dim")
+    not_run = cases[len(outcomes):]
+    summary = evidence.build_summary(ctx, started, outcomes, not_run, last.abort, final_safe_state, git, run_dir)
+    evidence.write_summary(run_dir, summary)
+    evidence.print_summary(term, run_dir, shown_dir, summary)
+    return {"PASS": EXIT_PASS, "FAIL": EXIT_FAIL, "ERROR": EXIT_ERROR}[summary["status"]]

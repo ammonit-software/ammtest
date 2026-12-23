@@ -1,13 +1,16 @@
-"""ammtest command line: run, vars, trace."""
+"""ammtest command line: run, vars, trace, verify."""
 
 import argparse
 import csv
 import os
 import sys
+from pathlib import Path
 
 from . import __version__
 from .client import AmmioClient, AmmioError
-from .runner import EXIT_ERROR, EXIT_FAIL, EXIT_PASS, Case, CollectionError, discover, run
+from .discovery import Case, CollectionError, discover
+from .evidence import verify_run
+from .runner import EXIT_ERROR, EXIT_FAIL, EXIT_PASS, run
 from .sut import DEFAULT_MAX_AGE
 
 DEFAULT_ENDPOINT = "tcp://127.0.0.1:5555"
@@ -20,7 +23,7 @@ def _table(headers: list[str], rows: list[list[str]]) -> str:
 
 
 def _cmd_run(args) -> int:
-    return run(args.path, args.endpoint, args.results, args.verbose, args.max_age)
+    return run(args.path, args.endpoint, args.results, args.verbose, args.max_age, args.sut)
 
 
 def _cmd_vars(args) -> int:
@@ -41,6 +44,8 @@ def _read_requirements(path: str, col: int, delimiter: str, skip_header: bool) -
             rows = list(csv.reader(f, delimiter=delimiter))
     except FileNotFoundError:
         raise CollectionError(f"requirements file not found: {path}") from None
+    except (csv.Error, ValueError) as e:  # not CSV, not UTF-8, bad delimiter
+        raise CollectionError(f"cannot read requirements file {path}: {e}") from e
     if skip_header:
         rows = rows[1:]
     ids = (row[col - 1].strip() for row in rows if len(row) >= col)
@@ -97,6 +102,15 @@ def _trace_reqs(cases: list[Case], reqs: list[str]) -> int:
     return EXIT_FAIL if uncovered or unknown else EXIT_PASS
 
 
+def _cmd_verify(args) -> int:
+    problems, sha256 = verify_run(Path(args.run))
+    for problem in problems:
+        print(f"  {problem}")
+    print(f"{args.run}: " + (f"{len(problems)} problem(s)" if problems else "reports match results.json"))
+    print(f"SHA-256 of results.json: {sha256}")
+    return EXIT_FAIL if problems else EXIT_PASS
+
+
 def _parser() -> argparse.ArgumentParser:
     default_endpoint = os.environ.get("AMMTEST_ENDPOINT", DEFAULT_ENDPOINT)
     endpoint_help = f"ammio endpoint (default: $AMMTEST_ENDPOINT, else {DEFAULT_ENDPOINT})"
@@ -105,7 +119,7 @@ def _parser() -> argparse.ArgumentParser:
         prog="ammtest",
         allow_abbrev=False,
         description="Write, run and trace system-level tests against any SUT through ammio.",
-        epilog="exit codes: 0 pass, 1 test failed / trace gap, 2 could not run",
+        epilog="exit codes: 0 pass, 1 test failed / trace gap / evidence modified, 2 could not run",
     )
     p.add_argument("--version", action="version", version=f"ammtest {__version__}")
     sub = p.add_subparsers(dest="command", required=True, metavar="command")
@@ -120,6 +134,11 @@ def _parser() -> argparse.ArgumentParser:
         default=os.environ.get("AMMTEST_MAX_AGE", str(DEFAULT_MAX_AGE)),  # str: argparse validates it
         help="a SUT output not received within this time is stale and makes the test an ERROR; "
         f"0 disables the check (default: $AMMTEST_MAX_AGE, else {DEFAULT_MAX_AGE})",
+    )
+    r.add_argument(
+        "--sut", metavar="TEXT", default=os.environ.get("AMMTEST_SUT"),
+        help="identification of the SUT under test (version, build, serial number), recorded in the evidence "
+        "(default: $AMMTEST_SUT)",
     )
     r.set_defaults(func=_cmd_run)
 
@@ -142,6 +161,10 @@ def _parser() -> argparse.ArgumentParser:
     t.add_argument("--delimiter", default=",", help="CSV delimiter (default: ,)")
     t.add_argument("--skip-header", action="store_true", help="ignore the first row")
     t.set_defaults(func=_cmd_trace)
+
+    c = sub.add_parser("verify", allow_abbrev=False, help="check that saved reports have not been modified")
+    c.add_argument("run", help="results folder of one run, e.g. results/2026-11-24_16-03-48")
+    c.set_defaults(func=_cmd_verify)
     return p
 
 
@@ -152,8 +175,11 @@ def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
         return args.func(args)
-    except (CollectionError, AmmioError) as e:
+    except (CollectionError, AmmioError, OSError) as e:
         print(f"ammtest: error: {e}", file=sys.stderr)
+        return EXIT_ERROR
+    except KeyboardInterrupt:
+        print("ammtest: interrupted by user", file=sys.stderr)
         return EXIT_ERROR
 
 
