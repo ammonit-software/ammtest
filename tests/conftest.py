@@ -7,6 +7,7 @@ rejected as "missing value"), and C-cast storage per type.
 
 import json
 import struct
+import sys
 import threading
 import time
 import uuid
@@ -108,6 +109,18 @@ class FakeAmmio:
         self._stop.set()
         self._thread.join()
         self._socket.close()
+
+
+@pytest.fixture(autouse=True)
+def fresh_imports(monkeypatch):
+    """A real run is one process: suites created by other tests must not leave their helpers loaded."""
+    before = set(sys.modules)
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    yield
+    for name in set(sys.modules) - before:
+        file = getattr(sys.modules[name], "__file__", None) or ""
+        if "pytest-of-" in file:
+            del sys.modules[name]
 
 
 @pytest.fixture

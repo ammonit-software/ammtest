@@ -4,7 +4,8 @@ import time
 
 import pytest
 
-from ammtest import AmmioClient, AmmioConnectionError, AmmioError, StaleValueError, between
+from ammtest import AmmioClient, AmmioConnectionError, AmmioError, Input, Output, StaleValueError
+from ammtest.sut import PreconditionFailed
 
 
 # --- client -------------------------------------------------------------------
@@ -46,8 +47,8 @@ def test_client_invalid_endpoint():
 
 def test_write_read_log(ammio, sut):
     ammio.define("x", 0, type="int32")
-    sut.write("x", 1)
-    assert sut.read("x") == 1
+    sut.write(Input("x"), 1)
+    assert sut.read(Input("x")) == 1
     sut.log("step 2")
     assert sut.lines == ["WRITE  x = 1", "READ   x = 1", "NOTE   step 2"]
 
@@ -55,21 +56,21 @@ def test_write_read_log(ammio, sut):
 def test_unknown_variable_suggests_closest(ammio, sut):
     ammio.define("brake_status", 0)
     with pytest.raises(AmmioError, match="unknown variable 'brake_stauts' \\(did you mean 'brake_status'\\?\\)"):
-        sut.check("brake_stauts", 1)
+        sut.check(Input("brake_stauts") == 1)
     assert ammio.requests[-1]["cmd"] == "list_vars"  # refused before reading
 
 
 def test_variable_table_is_refreshed_for_new_names(ammio, sut):
     ammio.define("a", 1)
-    sut.read("a")
+    sut.read(Input("a"))
     ammio.define("b", 2)  # appears after the table was fetched
-    assert sut.read("b") == 2
+    assert sut.read(Input("b")) == 2
 
 
 def test_write_to_output_is_refused(ammio, sut):
     ammio.define("brake_status", 0, dir="output")
     with pytest.raises(AmmioError, match="SUT output"):
-        sut.write("brake_status", 1)
+        sut.write(Output("brake_status"), 1)
     assert ammio.writes() == []
 
 
@@ -87,7 +88,7 @@ def test_write_to_output_is_refused(ammio, sut):
 def test_write_refuses_values_ammio_would_corrupt(ammio, sut, vtype, value, match):
     ammio.define("x", 0, type=vtype)
     with pytest.raises(ValueError, match=match):
-        sut.write("x", value)
+        sut.write(Input("x"), value)
     assert ammio.writes() == []
 
 
@@ -95,9 +96,9 @@ def test_write_logs_what_is_actually_stored(ammio, sut):
     ammio.define("door", 0, type="uint8")
     ammio.define("volt", 0, type="float32")
     ammio.define("speed", 0, type="int32")
-    sut.write("door", True)
-    sut.write("volt", 0.1)
-    sut.write("speed", 5.0)
+    sut.write(Input("door"), True)
+    sut.write(Input("volt"), 0.1)
+    sut.write(Input("speed"), 5.0)
     assert sut.lines == [
         "WRITE  door = True  (stored as uint8 1)",
         "WRITE  volt = 0.1  (stored as float32 0.10000000149011612)",
@@ -108,8 +109,8 @@ def test_write_logs_what_is_actually_stored(ammio, sut):
 
 def test_check_pass_and_fail_location(ammio, sut):
     ammio.set("x", 1)
-    assert sut.check("x", 1) is True
-    assert sut.check("x", between(2, 3)) is False  # FAIL-LINE
+    assert sut.check(Input("x") == 1) is True
+    assert sut.check(Input("x").between(2, 3)) is False  # FAIL-LINE
     assert sut.passed == 1
     assert sut.lines == ["PASS   x = 1  [== 1]", "FAIL   x = 1  [in [2, 3]]"]
     (fail,) = sut.failures
@@ -122,9 +123,9 @@ def test_failure_location_through_user_helper(ammio, sut):
     ammio.set("x", 0)
 
     def expect_on(s, var):
-        s.check(var, 1)  # HELPER-LINE
+        s.check(var == 1)  # HELPER-LINE
 
-    expect_on(sut, "x")
+    expect_on(sut, Input("x"))
     assert "HELPER-LINE" in sut.failures[0].source
 
 
@@ -150,35 +151,35 @@ def test_client_read_sample_has_timestamp(ammio, client):
 
 def test_stale_output_is_an_error(ammio, sut):
     ammio.define("brake_status", 1, type="uint8", dir="output")
-    assert sut.check("brake_status", 1)
+    assert sut.check(Output("brake_status") == 1)
     ammio.freeze("brake_status", 5)  # SUT stops publishing
     with pytest.raises(StaleValueError, match="'brake_status' is stale: last received from the SUT 5.0"):
-        sut.check("brake_status", 1)
+        sut.check(Output("brake_status") == 1)
     with pytest.raises(StaleValueError):
-        sut.read("brake_status")
+        sut.read(Output("brake_status"))
 
 
 def test_stale_during_timed_check(ammio, sut):
     ammio.define("x", 0, dir="output")
     threading.Timer(0.1, ammio.freeze, ("x", 10)).start()
     with pytest.raises(StaleValueError):
-        sut.check_until("x", 1, timeout=1.0)
+        sut.check_until(Output("x") == 1, timeout=1.0)
 
 
 def test_inputs_are_not_checked_for_freshness(ammio, sut):
     ammio.define("cmd", 1, dir="input")
     ammio.freeze("cmd", 60)  # last written a minute ago: normal for an input
-    assert sut.check("cmd", 1)
+    assert sut.check(Input("cmd") == 1)
 
 
 def test_never_received_and_future_timestamps(ammio, sut):
     ammio.define("x", 0, dir="output")
     ammio.stamps["x"] = 0  # ammio starts every value at timestamp 0
     with pytest.raises(StaleValueError, match="never been received"):
-        sut.read("x")
+        sut.read(Output("x"))
     ammio.freeze("x", -10)
     with pytest.raises(StaleValueError, match="clocks? .*not synchronized"):
-        sut.read("x")
+        sut.read(Output("x"))
 
 
 def test_max_age_zero_disables_the_check(ammio, client):
@@ -186,8 +187,8 @@ def test_max_age_zero_disables_the_check(ammio, client):
 
     ammio.define("x", 1, dir="output")
     ammio.freeze("x", 3600)
-    assert Sut(client, lambda *a: None, max_age=0).check("x", 1)
-    assert Sut(client, lambda *a: None, max_age=7200).check("x", 1)
+    assert Sut(client, lambda *a: None, max_age=0).check(Output("x") == 1)
+    assert Sut(client, lambda *a: None, max_age=7200).check(Output("x") == 1)
     with pytest.raises(ValueError):
         Sut(client, max_age=-1)
 
@@ -196,9 +197,9 @@ def test_negative_durations_rejected(ammio, sut):
     ammio.set("x", 1)
     for call in (
         lambda: sut.wait(-1),
-        lambda: sut.check_until("x", 1, timeout=-1),
-        lambda: sut.check_stable("x", 1, duration=-1),
-        lambda: sut.check_at("x", 1, at=1, tolerance=-1),
+        lambda: sut.check_until(Input("x") == 1, timeout=-1),
+        lambda: sut.check_stable(Input("x") == 1, duration=-1),
+        lambda: sut.check_at(Input("x") == 1, at=1, tolerance=-1),
     ):
         with pytest.raises(ValueError):
             call()
@@ -211,14 +212,14 @@ def test_check_until_passes_when_reached(ammio, sut):
     ammio.set("x", 0)
     ammio.set_later(0.2, "x", 1)
     t0 = time.monotonic()
-    assert sut.check_until("x", 1, timeout=1.0)
+    assert sut.check_until(Input("x") == 1, timeout=1.0)
     assert 0.15 < time.monotonic() - t0 < 0.6
 
 
 def test_check_until_times_out(ammio, sut):
     ammio.set("x", 0)
     t0 = time.monotonic()
-    assert not sut.check_until("x", 1, timeout=0.2)
+    assert not sut.check_until(Input("x") == 1, timeout=0.2)
     assert 0.2 <= time.monotonic() - t0 < 0.5
     assert "not reached within 0.2s" in sut.failures[0].message
 
@@ -226,38 +227,38 @@ def test_check_until_times_out(ammio, sut):
 def test_check_stable_holds(ammio, sut):
     ammio.set("x", 1)
     t0 = time.monotonic()
-    assert sut.check_stable("x", 1, duration=0.2)
+    assert sut.check_stable(Input("x") == 1, duration=0.2)
     assert time.monotonic() - t0 >= 0.2  # sampled up to the end of the window
 
 
 def test_check_stable_breaks(ammio, sut):
     ammio.set("x", 1)
     ammio.set_later(0.1, "x", 0)
-    assert not sut.check_stable("x", 1, duration=1.0)
+    assert not sut.check_stable(Input("x") == 1, duration=1.0)
     assert "broke after" in sut.failures[0].message
 
 
 def test_check_at_in_window(ammio, sut):
     ammio.set("x", 0)
     ammio.set_later(0.3, "x", 1)
-    assert sut.check_at("x", 1, at=0.3, tolerance=0.15)
+    assert sut.check_at(Input("x") == 1, at=0.3, tolerance=0.15)
 
 
 def test_check_at_too_early(ammio, sut):
     ammio.set("x", 0)
     ammio.set_later(0.05, "x", 1)
-    assert not sut.check_at("x", 1, at=0.5, tolerance=0.1)
+    assert not sut.check_at(Input("x") == 1, at=0.5, tolerance=0.1)
     assert "too early" in sut.failures[0].message
 
 
 def test_check_at_already_true_is_too_early(ammio, sut):
     ammio.set("x", 1)
-    assert not sut.check_at("x", 1, at=0.5, tolerance=0.1)
+    assert not sut.check_at(Input("x") == 1, at=0.5, tolerance=0.1)
 
 
 def test_check_at_never(ammio, sut):
     ammio.set("x", 0)
-    assert not sut.check_at("x", 1, at=0.1, tolerance=0.05)
+    assert not sut.check_at(Input("x") == 1, at=0.1, tolerance=0.05)
     assert "no transition" in sut.failures[0].message
 
 
@@ -272,10 +273,10 @@ def test_limits_must_be_finite(ammio, client, sut, bad):
     for call in (
         lambda: Sut(client, max_age=bad),  # NaN would silently disable the stale check
         lambda: sut.wait(bad),
-        lambda: sut.check_until("x", 0, timeout=bad),  # NaN would never time out
-        lambda: sut.check_until("x", 0, timeout=1, interval=bad),
-        lambda: sut.check_stable("x", 1, duration=bad),
-        lambda: sut.check_at("x", 0, at=bad),
+        lambda: sut.check_until(Input("x") == 0, timeout=bad),  # NaN would never time out
+        lambda: sut.check_until(Input("x") == 0, timeout=1, interval=bad),
+        lambda: sut.check_stable(Input("x") == 1, duration=bad),
+        lambda: sut.check_at(Input("x") == 0, at=bad),
     ):
         with pytest.raises(ValueError, match="finite number >= 0"):
             call()
@@ -292,9 +293,60 @@ def test_check_stable_reports_what_it_rests_on(ammio, sut):
     ammio.define("silent", 1, dir="output")
     ammio.define("cmd", 1)
     ammio.freeze("silent", 0.1)  # fresh enough to be read, but never updated during the check
-    for var in ("live", "silent", "cmd"):
-        assert sut.check_stable(var, 1, duration=0.1)
+    for signal in (Output("live"), Output("silent"), Input("cmd")):
+        assert sut.check_stable(signal == 1, duration=0.1)
     live, silent, cmd = sut.lines
     assert re.search(r"held for 0.1s \(\d+ samples, [1-9]\d* SUT updates, max gap 0\.\d{3}s\)", live)
     assert " samples, 0 SUT updates, " in silent
     assert "SUT updates" not in cmd
+
+
+# --- signals in sut ---------------------------------------------------------------
+
+
+def test_time_counts_from_the_stimulus(ammio, sut):
+    ammio.define("cmd", 0)
+    ammio.define("x", 0, dir="output")
+    x = Output("x")
+    moment = sut.write(Input("cmd"), 1)
+    time.sleep(0.2)
+    ammio.set("x", 1)
+    assert sut.check_until(x == 1, timeout=0.1)  # counted from the call
+    assert not sut.check_until(x == 1, timeout=0.1, since=moment)
+    assert "too late: first seen after 0.2" in sut.failures[0].message
+    assert "(timeout 0.1s since cmd = 1)" in sut.failures[0].message
+    assert sut.check_until(x == 1, timeout=5, since=moment)
+    assert sut.check_at(x == 1, at=0.3, tolerance=0.2, since=moment)
+    assert not sut.check_at(x == 1, at=0.05, tolerance=0.05, since=moment)
+    assert "too late" in sut.failures[1].message
+    for bad in (0.5, True):
+        with pytest.raises(TypeError, match="since must be"):
+            sut.check_until(x == 1, timeout=1, since=bad)
+
+
+def test_require(ammio, sut):
+    ammio.set("x", 0)
+    x = Input("x")
+    sut.require(x == 0)
+    ammio.set_later(0.1, "x", 1)
+    sut.require(x == 1, timeout=1.0)
+    assert sut.passed == 0 and sut.failures == []
+    assert sut.lines[0] == "MET    x = 0  [== 0]"
+    with pytest.raises(PreconditionFailed):
+        sut.require(x == 5)  # REQUIRE-LINE
+    assert "REQUIRE-LINE" in sut.failures[0].source
+
+
+def test_signal_direction_must_match(ammio, sut):
+    ammio.define("out", 0, dir="output")
+    with pytest.raises(AmmioError, match="declared as Input but ammio lists it as output"):
+        sut.read(Input("out"))
+
+
+def test_strings_and_results_are_refused_with_a_hint(ammio, sut):
+    ammio.set("x", 1)
+    with pytest.raises(TypeError, match="declare it as Input"):
+        sut.write("x", 1)
+    for wrong in ("x", True, Input("x")):
+        with pytest.raises(TypeError, match="expected a condition"):
+            sut.check(wrong)

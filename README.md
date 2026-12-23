@@ -24,18 +24,37 @@ It is deliberately minimal, to keep it easy to learn, review and qualify. The on
 uv pip install ammtest
 ```
 
+Declare the SUT variables once. ammtest writes the file for you from ammio's variable table:
+
+```bash
+ammtest vars --signals tests/_signals.py
+```
+
+```python
+# tests/_signals.py
+from ammtest import Input, Output
+
+brake_pressure = Output('brake_pressure')  # float32
+brake_request = Input('brake_request')  # uint8
+brake_status = Output('brake_status')  # uint8
+```
+
 ```python
 # tests/TC_001_brake.py
-from ammtest import ammtest, between
+from _signals import brake_pressure, brake_request, brake_status
+from ammtest import ammtest
 
 @ammtest(
-    description="Brake engages within 500 ms of a brake request and holds pressure",
+    description="Brake engages within 500 ms of a brake request, and builds and holds pressure",
     requirements={"REQ-1416": "A", "REQ-1418": "B"},   # requirement id -> baseline
 )
 def test_brake_engages(sut):
-    sut.write("brake_request", 1)
-    sut.check_until("brake_status", 1, timeout=0.5)
-    sut.check_stable("brake_pressure", between(80, 120), duration=1.0)
+    sut.require(brake_status == 0)
+
+    request = sut.write(brake_request, 1)
+    sut.check_until(brake_status == 1, timeout=0.5, since=request)
+    sut.check_until(brake_pressure >= 80, timeout=0.8, since=request)
+    sut.check_stable(brake_pressure.between(80, 120), duration=1.0)
 ```
 
 ```bash
@@ -50,7 +69,7 @@ ammtest run tests/TC_001_brake.py::test_brake_engages -v   # one test, full log 
 The terminal shows one line per test (plus the reason when one fails); `-v` streams the full report instead:
 
 ```
-TC_001_brake.py::test_brake_engages ... PASS (1.221s)
+TC_001_brake.py::test_brake_engages ... PASS (1.414s)
 safe state (end of run) ... APPLIED
 ------------------------------------------------------------
 1 tests: 1 passed, 0 failed, 0 errors
@@ -66,14 +85,15 @@ The evidence report (`results/<date_time>/TC_001_brake.test_brake_engages.txt`):
                             AMMTEST EXECUTION REPORT
 ================================================================================
   Test:           TC_001_brake.py::test_brake_engages
-  Description:    Brake engages within 500 ms of a brake request and holds pressure
+  Description:    Brake engages within 500 ms of a brake request, and builds and holds pressure
   Requirements:   REQ-1416  [A]
                   REQ-1418  [B]
   File SHA-256:   1422b9fa516a29beb3b548191aae5879a563dc08c2dc8aa5240fcbce3b2ffb69
   Git:            eeecdf97c1dde4818c9c345fe386f56481933a8b  (committed)
   Safe state:     _safe_state.py
   Safe state SHA: 9f272d00e48bfa87b754c0da0772fe386669109f2bc30df42182225cea0f43c4
-  Helper files:   (none)
+  Helper files:   _signals.py  (committed)
+                    b0f5d3f1a4c7e86f0f1c2ab65a3c9d1f7f2f0a9d5b8e4c3a2918273645546372
 --------------------------------------------------------------------------------
   SUT:            brake-ecu 1.4.2
   Started:        2026-11-24 16:03:48
@@ -81,13 +101,13 @@ The evidence report (`results/<date_time>/TC_001_brake.test_brake_engages.txt`):
   Host:           bench-01
   Endpoint:       tcp://127.0.0.1:5555
   Max value age:  1.0s (older SUT outputs are an ERROR)
-  Tool:           ammtest 0.2.0, Python 3.13.1, Linux-6.8.0-x86_64-with-glibc2.39
+  Tool:           ammtest 0.3.0, Python 3.13.1, Linux-6.8.0-x86_64-with-glibc2.39
 ================================================================================
 
 --- SAFE STATE ---
 
 16:03:48.887    +0.001s  WRITE  brake_request = 0
-16:03:49.098    +0.212s  PASS   brake_status = 0  [== 0]  after 0.211s (timeout 1.0s)
+16:03:49.098    +0.212s  MET    brake_status = 0  [== 0]  after 0.211s (timeout 1.0s)
 
 --- INITIAL STATE ---
 
@@ -97,15 +117,17 @@ The evidence report (`results/<date_time>/TC_001_brake.test_brake_engages.txt`):
 
 --- LOG ---
 
-16:03:49.112    +0.000s  WRITE  brake_request = 1
-16:03:49.319    +0.207s  PASS   brake_status = 1  [== 1]  after 0.207s (timeout 0.5s)
-16:03:50.321    +1.209s  PASS   brake_pressure = 100.0  [in [80, 120]]  held for 1.0s (98 samples, 10 SUT updates, max gap 0.012s)
+16:03:49.112    +0.000s  MET    brake_status = 0  [== 0]
+16:03:49.113    +0.001s  WRITE  brake_request = 1
+16:03:49.320    +0.208s  PASS   brake_status = 1  [== 1]  after 0.207s (timeout 0.5s since brake_request = 1)
+16:03:49.524    +0.412s  PASS   brake_pressure = 86.0  [>= 80]  after 0.411s (timeout 0.8s since brake_request = 1)
+16:03:50.526    +1.414s  PASS   brake_pressure = 100.0  [in [80, 120]]  held for 1.0s (98 samples, 10 SUT updates, max gap 0.012s)
 
 --- RESULT ---
 
   Status:         PASS
-  Duration:       1.209s
-  Checks:         2 passed, 0 failed
+  Duration:       1.414s
+  Checks:         3 passed, 0 failed
 ================================================================================
 ```
 
@@ -113,30 +135,54 @@ The evidence report (`results/<date_time>/TC_001_brake.test_brake_engages.txt`):
 
 A test is a function decorated with `@ammtest` that takes one argument, `sut`. Its identity in the evidence is its file's SHA-256 and git commit, so there is no version field to maintain.
 
+### Signals
+
+A signal is a SUT variable, declared as an `Input` (the test drives it) or an `Output` (the SUT produces it). Comparing one gives a **condition**, which `sut` evaluates and describes in the report:
+
+| Condition | In the report |
+|-----------|---------------|
+| `brake_status == 1`, also `!=` `<` `<=` `>` `>=` | `[== 1]` |
+| `pressure.between(80, 120)` (bounds included) | `[in [80, 120]]` |
+| `voltage.approx(3.3, tol=0.1)` | `[== 3.3 +- 0.1]` |
+| `mode.satisfies(lambda v: v in (2, 3), "is 2 or 3")` | `[is 2 or 3]` |
+
+- **Mistakes are found before the rig moves.** Every declared signal is compared with ammio's table when the run starts. If a name is unknown or an input is declared as an output, nothing runs.
+- **A condition is not a result.** `assert brake_status == 1`, `if brake_status == 1` and `80 <= pressure <= 120` raise an error instead of being silently true. A condition that is written but never given to `sut` makes the test an ERROR.
+- **Sharing them:** `_signals.py` is found from its own folder and every folder below it, whether you run the whole suite, a folder or a single file.
+
 ### `sut`: inputs and checks
 
 | Call | Meaning |
 |------|---------|
-| `sut.write(var, value)` | Force a SUT input |
-| `sut.read(var)` | Read and log a value (no verdict) |
-| `sut.check(var, expected)` | Satisfied **right now** |
-| `sut.check_until(var, expected, timeout)` | Becomes satisfied **within** `timeout` s |
-| `sut.check_stable(var, expected, duration)` | Stays satisfied for the **whole** `duration` s |
-| `sut.check_at(var, expected, at, tolerance=0.1)` | **Starts** being satisfied at `at` ± `tolerance` s |
+| `sut.write(signal, value)` | Force a SUT input. Returns the moment, for `since=` |
+| `sut.read(signal)` | Read and log a value (no verdict) |
+| `sut.require(condition, timeout=0)` | Precondition: holds now, or within `timeout` s. If not, the test stops |
+| `sut.check(condition)` | Holds **right now** |
+| `sut.check_until(condition, timeout, since=None)` | Becomes true **within** `timeout` s |
+| `sut.check_stable(condition, duration)` | Stays true for the **whole** `duration` s |
+| `sut.check_at(condition, at, tolerance=0.1, since=None)` | **Starts** being true at `at` ± `tolerance` s |
 | `sut.wait(seconds)` | Sleep |
 | `sut.log(message)` | Add a note to the report (test step, rationale) |
 
+- **Count time from the stimulus.** Without `since=`, a limit counts from the moment of the call, so a second check gets extra time. With `since=request`, every limit counts from that write.
+- **Prove the starting point.** `check_until(brake_status == 1, ...)` also passes if the brake was already engaged. `sut.require(brake_status == 0)` before the stimulus rules that out.
 - **Checks are soft.** A failed check is logged and recorded, and the test goes on. The test FAILs at the end if any check failed, and the report lists each failure with `file:line`.
-- **Every check returns `True`/`False`.** To stop the test when a precondition fails, write `assert sut.check_until(...)`.
+- **`require` is not a check.** It stops the test (FAIL) when it is not met, but meeting it does not verify anything: a test with only preconditions is an ERROR.
 - **A test must make at least one check.** Without one it verified nothing, so it is an ERROR. A passing plain `assert` leaves nothing in the report and does not count.
 - **`check_stable` reports what it rests on:** the number of samples, how many times the SUT refreshed the value, and the largest gap between samples. `0 SUT updates` means the whole window rests on one value received before it.
 - **Timed checks sample every 10 ms** (`interval=` to change it). Measured times have that resolution plus one ammio round trip. They can never be finer than the bus cycle of ammio's interface (`period_ms`, 100 ms by default).
 
 ### Variables are checked against ammio's variable table
 
+Unknown names and wrong directions stop the run before it starts:
+
+```
+signals do not match ammio at tcp://127.0.0.1:5555:
+  unknown variable 'brake_stauts' (did you mean 'brake_status'?)
+```
+
 A value that ammio would silently corrupt is never written. These cases fail the test as ERROR before anything is sent:
 
-- **Unknown names:** `unknown variable 'brake_stauts' (did you mean 'brake_status'?)`
 - **Writing a SUT output:** outputs are read-only.
 - **Values the type can't hold.** ammio stores values with a plain C cast, so without this check:
   - `300` written to a `uint8` would be stored as `44`;
@@ -149,21 +195,7 @@ WRITE  door_closed = True  (stored as uint8 1)
 WRITE  ref_voltage = 0.1  (stored as float32 0.10000000149011612)
 ```
 
-Compare `float32` values with `approx`, not equality.
-
-### `expected`: values and conditions
-
-```python
-from ammtest import eq, ne, lt, le, gt, ge, between, approx, Condition
-
-sut.check("brake_status", 1)                     # plain value = equality   -> [== 1]
-sut.check("speed", lt(5))                        #                          -> [< 5]
-sut.check("voltage", approx(3.3, tol=0.1))       #                          -> [== 3.3 +- 0.1]
-sut.check("pressure", between(80, 120))          # bounds included          -> [in [80, 120]]
-sut.check("mode", Condition(lambda v: v in (2, 3), "is 2 or 3"))   # custom -> [is 2 or 3]
-```
-
-Each condition describes itself in the report, so the evidence reads the same whichever way the test was written.
+Compare `float32` values with `.approx`, not equality.
 
 ### Stale values are an ERROR, not a PASS
 
@@ -186,9 +218,11 @@ StaleValueError: 'brake_status' is stale: last received from the SUT 5.006s ago 
 Put a `_safe_state.py` next to your tests:
 
 ```python
+from _signals import brake_request, brake_status
+
 def safe_state(sut):
-    sut.write("brake_request", 0)
-    sut.check_until("brake_status", 0, timeout=1.0)
+    sut.write(brake_request, 0)
+    sut.require(brake_status == 0, timeout=1.0)
 ```
 
 - **When it runs:** before every test, and at the end of the run. That includes a run stopped by a test error, by Ctrl+C, or because the evidence can't be written (disk full).
@@ -202,8 +236,8 @@ def safe_state(sut):
 | Status | When |
 |--------|------|
 | `PASS` | At least one check was made and none failed |
-| `FAIL` | A check failed, or a plain `assert` failed |
-| `ERROR` | The test could not execute, or verified nothing: no checks, unknown variable, refused write, stale SUT output, bug in the test, `sys.exit()`, safe state failed |
+| `FAIL` | A check or a `require` failed, or a plain `assert` failed |
+| `ERROR` | The test could not execute, or verified nothing: no checks, a condition never checked, unknown variable, refused write, stale SUT output, bug in the test, `sys.exit()`, safe state failed |
 
 If the connection to ammio is lost, a safe state fails, or you press Ctrl+C, the run stops. The remaining tests are reported as `NOT RUN`.
 
@@ -220,7 +254,7 @@ If the connection to ammio is lost, a safe state fails, or you press Ctrl+C, the
 
 ```bash
 ammtest run <path> [-e ENDPOINT] [-r RESULTS] [-v] [--max-age SECONDS] [--sut TEXT]   # run tests, write evidence
-ammtest vars [-e ENDPOINT]                            # list the variables ammio exposes
+ammtest vars [-e ENDPOINT] [--signals FILE]           # list the variables ammio exposes, or write them as signals
 ammtest trace <path>                                  # tests -> requirements
 ammtest trace <path> --reqs reqs.csv [--col N] [--delimiter ";"] [--skip-header]
 ammtest verify <results/run>                          # check that saved reports have not been modified
@@ -258,25 +292,25 @@ Configuration management of the evidence:
 
 ## Design for qualification
 
-- **Small and reviewable.** About 1,700 lines including docstrings, a single runtime dependency (`pynng`), and no plugins or hidden configuration.
+- **Small and reviewable.** About 1,800 lines including docstrings, a single runtime dependency (`pynng`), and no plugins or hidden configuration.
 - **Deterministic evidence.** Report text comes from explicit condition objects, never from parsing source code. Values are logged as ammio actually stores them.
 - **Verified.** The framework has its own test suite (`uv run pytest`), run against an in-process fake ammio that mirrors ammio's protocol (error codes, directions, C-cast storage). CI runs it on Linux and Windows, with Python 3.12 and 3.13.
 
-## Migrating from 0.1
+## Migrating from 0.2
 
-| 0.1 | 0.2 |
+Generate the signals with `ammtest vars --signals tests/_signals.py`, import the ones each test uses, and change the calls. Tests that still use quoted names are reported as ERROR.
+
+| 0.2 | 0.3 |
 |-----|-----|
-| `def test(cl: AmmioClient, th: AmmTestHelper)` | `def test(sut)` |
-| `cl.write("x", 1)` / `cl.read("x")` | `sut.write("x", 1)` / `sut.read("x")` |
-| `th.check("x", lambda v: v == 1)` | `sut.check("x", 1)` |
-| `th.check("x", lambda v: 80 <= v <= 120)` | `sut.check("x", between(80, 120))` |
-| `th.check_until / check_stable / check_at / wait` | same names on `sut` |
-| `requirements=[{"req": "REQ-1", "baseline": "A"}]` | `requirements={"REQ-1": "A"}` |
-| `version="0.1.0"` | removed: the file hash and git commit identify the test |
-| `ammtest trace-tests <path>` | `ammtest trace <path>` |
-| `ammtest trace-reqs <path> --reqs=f.csv --col=1` | `ammtest trace <path> --reqs f.csv --col 1` |
-| `--tests-root`, `--output` | removed (redirect output with `>` if needed) |
-| exit code always 0 | 0 pass, 1 failed, 2 could not run |
+| `sut.write("x", 1)` / `sut.read("x")` | `sut.write(x, 1)` / `sut.read(x)` |
+| `sut.check("x", 1)` | `sut.check(x == 1)` |
+| `sut.check("x", lt(5))`, also `ne` `le` `gt` `ge` | `sut.check(x < 5)` |
+| `sut.check("x", between(80, 120))` | `sut.check(x.between(80, 120))` |
+| `sut.check("x", approx(3.3, tol=0.1))` | `sut.check(x.approx(3.3, tol=0.1))` |
+| `sut.check("x", Condition(fn, "is even"))` | `sut.check(x.satisfies(fn, "is even"))` |
+| `sut.check_until("x", 1, timeout=1)`, also `check_stable`, `check_at` | `sut.check_until(x == 1, timeout=1)` |
+| `assert sut.check_until("x", 1, timeout=1)` | `sut.require(x == 1, timeout=1)` |
+| test that makes no `sut.check*` call: PASS | ERROR |
 
 ## Development
 

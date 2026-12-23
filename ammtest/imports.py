@@ -74,17 +74,17 @@ def local_imports(source: bytes) -> dict[Path, str]:
     return dict(sorted(files.items()))
 
 
-def misloaded_import(file: Path, source: bytes, root: Path) -> str | None:
-    """Explain the problem if `file` got another folder's helper.
+def misloaded_import(source: bytes, folders: list[Path]) -> str | None:
+    """Explain the problem if `source` did not get its helpers from the first of `folders` that has them.
 
     Python loads each module name once per process: if two folders have their own
     `_helpers.py`, the second folder would silently run the first one's code.
     """
     for name in sorted(n for n in _imported_names(source) if "." not in n):
         loaded = getattr(sys.modules.get(name), "__file__", None)
-        if loaded is None or root not in Path(loaded).resolve().parents:
+        if loaded is None or not _is_local(Path(loaded).resolve()):
             continue
-        candidates = (f for d in (file.parent, root) for f in (d / name / "__init__.py", d / f"{name}.py"))
+        candidates = (f for d in folders for f in (d / name / "__init__.py", d / f"{name}.py"))
         expected = next((f for f in candidates if f.is_file()), None)
         if expected and expected.resolve() != Path(loaded).resolve():
             return (f"'import {name}' should load {expected}, but {loaded} is already loaded under "

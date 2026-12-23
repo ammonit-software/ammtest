@@ -9,10 +9,9 @@ import sys
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
 
 from .client import AmmioClient, AmmioError, StaleValueError, Value
-from .conditions import as_condition
+from .signals import Condition, Input, Output, Signal
 
 POLL_INTERVAL = 0.01  # seconds between samples in timed checks
 DEFAULT_MAX_AGE = 1.0  # seconds; older SUT outputs are stale (ammio interfaces refresh every 100 ms by default)
@@ -97,15 +96,27 @@ def require_nonneg(**values: float) -> None:
             raise ValueError(f"{name} must be a finite number >= 0, got {value!r}")
 
 
+@dataclass(frozen=True)
+class Moment:
+    """When something was done to the SUT: returned by `write`, used as `since=` in timed checks."""
+
+    time: float  # time.monotonic()
+    what: str
+
+
+class PreconditionFailed(Exception):
+    """A `sut.require` was not met: the test stops. The failure is already recorded."""
+
+
 class Sut:
     """Handle on the System Under Test, passed to every test function.
 
     - Every call is logged with a timestamp in the test report.
-    - Checks are soft: a failed check is recorded and the test goes on;
-      the test FAILs at the end if any check failed.
-    - Every check returns True/False, so a test can branch on it.
-    - `expected` is a value (equality), a Condition (eq, between, approx, ...)
-      or any callable.
+    - Checks are soft: a failed check is recorded and the test goes on; the
+      test FAILs at the end if any check failed. `require` stops the test.
+    - A condition compares a declared signal: `brake_status == 1`,
+      `pressure.between(80, 120)`.
+    - Time limits count from the call, or from a stimulus with `since=`.
     - Timed checks sample every `interval` seconds; measured times have that
       resolution plus one ammio round trip.
     - Every read of a SUT output is checked for freshness: if ammio has not
@@ -124,24 +135,26 @@ class Sut:
 
     # --- I/O -------------------------------------------------------------
 
-    def write(self, var_id: str, value: Value) -> None:
-        """Force SUT input `var_id` to `value`.
+    def write(self, signal: Input, value: Value) -> Moment:
+        """Force `signal` to `value`. Returns the moment, to time checks from it.
 
-        Refused (ERROR) if `var_id` is a SUT output, or if the variable's type
+        Refused (ERROR) if `signal` is a SUT output, or if the variable's type
         cannot hold `value` exactly (ammio would wrap or truncate it silently).
         """
-        info = self._var(var_id)
-        if info.get("dir") == "output":
-            raise AmmioError(f"cannot write {var_id!r}: it is a SUT output (read-only)")
-        stored = stored_value(var_id, info.get("type"), value)
-        self._client.write(var_id, value)
+        info = self._info(signal)
+        if not isinstance(signal, Input):
+            raise AmmioError(f"cannot write {signal.name!r}: it is a SUT output (read-only)")
+        stored = stored_value(signal.name, info.get("type"), value)
+        moment = Moment(time.monotonic(), f"{signal.name} = {value!r}")  # before sending: never flatters the SUT
+        self._client.write(signal.name, value)
         note = "" if repr(stored) == repr(value) else f"  (stored as {info.get('type')} {stored!r})"
-        self._log(f"WRITE  {var_id} = {value!r}{note}")
+        self._log(f"WRITE  {moment.what}{note}")
+        return moment
 
-    def read(self, var_id: str) -> Value:
-        """Read `var_id` and log it (no verdict)."""
-        value = self._read(var_id)
-        self._log(f"READ   {var_id} = {value!r}")
+    def read(self, signal: Signal) -> Value:
+        """Read `signal` and log it (no verdict)."""
+        value, _ = self._sample(signal)
+        self._log(f"READ   {signal.name} = {value!r}")
         return value
 
     def wait(self, seconds: float) -> None:
@@ -156,118 +169,121 @@ class Sut:
 
     # --- checks ----------------------------------------------------------
 
-    def check(self, var_id: str, expected: Any) -> bool:
-        """`var_id` satisfies `expected` right now."""
-        self._var(var_id)
-        cond = as_condition(expected)
-        value = self._read(var_id)
-        return self._verdict("check", cond(value), f"{var_id} = {value!r}  [{cond}]")
+    def require(self, condition: Condition, timeout: float = 0.0, interval: float = POLL_INTERVAL) -> None:
+        """Precondition: `condition` holds now, or within `timeout` seconds. If not, the test stops (FAIL).
 
-    def check_until(self, var_id: str, expected: Any, timeout: float, interval: float = POLL_INTERVAL) -> bool:
-        """`var_id` satisfies `expected` at some point within `timeout` seconds."""
-        require_nonneg(timeout=timeout, interval=interval)
-        self._var(var_id)
-        cond = as_condition(expected)
-        start = time.monotonic()
-        while True:
-            value = self._read(var_id)
-            elapsed = time.monotonic() - start
-            ok = cond(value)
-            if ok and elapsed <= timeout:
-                return self._verdict(
-                    "check_until", True,
-                    f"{var_id} = {value!r}  [{cond}]  after {elapsed:.3f}s (timeout {timeout}s)",
-                )
-            if elapsed >= timeout:
-                return self._verdict(
-                    "check_until", False,
-                    f"{var_id} = {value!r}  [{cond}]  not reached within {timeout}s",
-                )
-            time.sleep(min(interval, timeout - elapsed))
+        It does not count as a check: a test that only has preconditions verified nothing.
+        """
+        ok, detail = self._wait_for(condition, timeout, None, interval)
+        if not ok:
+            self._fail("require", detail)
+            raise PreconditionFailed(detail)
+        self._log(f"MET    {detail}")
 
-    def check_stable(self, var_id: str, expected: Any, duration: float, interval: float = POLL_INTERVAL) -> bool:
-        """`var_id` satisfies `expected` continuously for `duration` seconds."""
+    def check(self, condition: Condition) -> bool:
+        """`condition` holds right now."""
+        signal = _signal_of(condition)
+        value, _ = self._sample(signal)
+        return self._verdict("check", condition.holds(value), _seen(condition, value))
+
+    def check_until(self, condition: Condition, timeout: float, since: Moment | None = None,
+                    interval: float = POLL_INTERVAL) -> bool:
+        """`condition` holds at some point within `timeout` seconds."""
+        return self._verdict("check_until", *self._wait_for(condition, timeout, since, interval))
+
+    def check_stable(self, condition: Condition, duration: float, interval: float = POLL_INTERVAL) -> bool:
+        """`condition` holds continuously for `duration` seconds from now."""
         require_nonneg(duration=duration, interval=interval)
-        self._var(var_id)
-        cond = as_condition(expected)
+        signal = _signal_of(condition)
+        self._info(signal)  # fetch the variable table before the clock starts
         samples, gap, previous, stamps = 0, 0.0, 0.0, set()
         start = time.monotonic()
         while True:
             elapsed = time.monotonic() - start  # taken before the read: last sample is at/after `duration`
-            value, stamp = self._sample(var_id)
+            value, stamp = self._sample(signal)
             samples, gap, previous = samples + 1, max(gap, elapsed - previous), elapsed
             stamps.add(stamp)
-            if not cond(value):
+            if not condition.holds(value):
                 return self._verdict(
                     "check_stable", False,
-                    f"{var_id} = {value!r}  [{cond}]  broke after {elapsed:.3f}s (required {duration}s)",
+                    f"{_seen(condition, value)}  broke after {elapsed:.3f}s (required {duration}s)",
                 )
             if elapsed >= duration:
                 # What the claim rests on: between samples, and between SUT updates, nothing is known.
-                updates = f", {len(stamps) - 1} SUT updates" if self._var(var_id).get("dir") == "output" else ""
+                updates = f", {len(stamps) - 1} SUT updates" if isinstance(signal, Output) else ""
                 return self._verdict(
                     "check_stable", True,
-                    f"{var_id} = {value!r}  [{cond}]  held for {duration}s "
+                    f"{_seen(condition, value)}  held for {duration}s "
                     f"({samples} samples{updates}, max gap {gap:.3f}s)",
                 )
             time.sleep(min(interval, duration - elapsed))
 
-    def check_at(
-        self, var_id: str, expected: Any, at: float, tolerance: float = 0.1, interval: float = POLL_INTERVAL
-    ) -> bool:
-        """`var_id` starts satisfying `expected` at `at` +- `tolerance` seconds from now.
+    def check_at(self, condition: Condition, at: float, tolerance: float = 0.1, since: Moment | None = None,
+                 interval: float = POLL_INTERVAL) -> bool:
+        """`condition` starts to hold at `at` +- `tolerance` seconds.
 
-        Already satisfied at the first sample counts as a transition at ~0s.
+        Already holding at the first sample counts as starting at that moment.
         """
         require_nonneg(at=at, tolerance=tolerance, interval=interval)
-        self._var(var_id)
-        cond = as_condition(expected)
-        window = f"expected {at}s +- {tolerance}s"
-        start = time.monotonic()
+        signal = _signal_of(condition)
+        self._info(signal)
+        start, origin = _origin(since)
+        window = f"expected {at}s +- {tolerance}s{origin}"
         while True:
-            value = self._read(var_id)
+            value, _ = self._sample(signal)
             elapsed = time.monotonic() - start
-            if cond(value):
+            seen = _seen(condition, value)
+            if condition.holds(value):
                 if elapsed < at - tolerance:
-                    return self._verdict(
-                        "check_at", False,
-                        f"{var_id} = {value!r}  [{cond}]  too early: {elapsed:.3f}s ({window})",
-                    )
+                    return self._verdict("check_at", False, f"{seen}  too early: {elapsed:.3f}s ({window})")
                 if elapsed <= at + tolerance:
-                    return self._verdict(
-                        "check_at", True,
-                        f"{var_id} = {value!r}  [{cond}]  at {elapsed:.3f}s ({window})",
-                    )
+                    return self._verdict("check_at", True, f"{seen}  at {elapsed:.3f}s ({window})")
+                return self._verdict("check_at", False, f"{seen}  too late: first seen at {elapsed:.3f}s ({window})")
             if elapsed >= at + tolerance:
                 return self._verdict(
-                    "check_at", False,
-                    f"{var_id} = {value!r}  [{cond}]  no transition by {at + tolerance:.3f}s ({window})",
-                )
+                    "check_at", False, f"{seen}  no transition by {at + tolerance:.3f}s ({window})")
             time.sleep(min(interval, at + tolerance - elapsed))
 
     # --- internals -------------------------------------------------------
 
-    def _var(self, var_id: str) -> dict:
-        """ammio's description of `var_id`; unknown names fail with a suggestion."""
-        info = self._vars.get(var_id)
-        if info is None:  # first use, or the table changed: refresh once
+    def _wait_for(self, condition: Condition, timeout: float, since: Moment | None,
+                  interval: float) -> tuple[bool, str]:
+        """Sample until `condition` holds or `timeout` expires: (held in time, description)."""
+        require_nonneg(timeout=timeout, interval=interval)
+        signal = _signal_of(condition)
+        self._info(signal)  # fetch the variable table before the clock starts
+        start, origin = _origin(since)
+        while True:
+            value, _ = self._sample(signal)
+            elapsed = time.monotonic() - start
+            seen = _seen(condition, value)
+            if condition.holds(value):
+                if not timeout:
+                    return True, seen
+                if elapsed <= timeout:
+                    return True, f"{seen}  after {elapsed:.3f}s (timeout {timeout}s{origin})"
+                return False, f"{seen}  too late: first seen after {elapsed:.3f}s (timeout {timeout}s{origin})"
+            if elapsed >= timeout:
+                return False, f"{seen}  not reached within {timeout}s{origin}" if timeout else seen
+            time.sleep(min(interval, timeout - elapsed))
+
+    def _info(self, signal: Signal) -> dict:
+        """ammio's description of `signal`; a wrong name or direction is refused."""
+        if not isinstance(signal, Signal):
+            raise TypeError(f"expected a declared signal, got {signal!r}: declare it as Input(name) or Output(name)")
+        if signal.name not in self._vars:  # first use, or the table changed: refresh once
             self._vars = {v["var_id"]: v for v in self._client.list_vars()}
-            info = self._vars.get(var_id)
-        if info is None:
-            close = difflib.get_close_matches(str(var_id), list(self._vars), n=1)
-            hint = f" (did you mean {close[0]!r}?)" if close else ""
-            raise AmmioError(f"unknown variable {var_id!r}{hint}")
-        return info
+        problem = signal_problem(signal, self._vars)
+        if problem:
+            raise AmmioError(problem)
+        return self._vars[signal.name]
 
-    def _read(self, var_id: str) -> Value:
-        return self._sample(var_id)[0]
-
-    def _sample(self, var_id: str) -> tuple[Value, int | None]:
+    def _sample(self, signal: Signal) -> tuple[Value, int | None]:
         """(value, timestamp), refused if stale."""
-        info = self._var(var_id)
-        value, stamp = self._client.read_sample(var_id)
-        if self.max_age and info.get("dir") == "output":
-            check_fresh(var_id, stamp, self.max_age)
+        self._info(signal)
+        value, stamp = self._client.read_sample(signal.name)
+        if self.max_age and isinstance(signal, Output):
+            check_fresh(signal.name, stamp, self.max_age)
         return value, stamp
 
     def _snapshot(self) -> list[tuple[str, str, str, str, str]]:
@@ -299,9 +315,43 @@ class Sut:
             self.passed += 1
             self._log(f"PASS   {detail}", "pass")
         else:
-            self._log(f"FAIL   {detail}", "fail")
-            self.failures.append(Failure(f"{kind}: {detail}", *_caller()))
+            self._fail(kind, detail)
         return ok
+
+    def _fail(self, kind: str, detail: str) -> None:
+        self._log(f"FAIL   {detail}", "fail")
+        self.failures.append(Failure(f"{kind}: {detail}", *_caller()))
+
+
+def signal_problem(signal: Signal, variables: dict[str, dict]) -> str | None:
+    """Why `signal` does not match ammio's variable table, if it does not."""
+    info = variables.get(signal.name)
+    if info is None:
+        close = difflib.get_close_matches(signal.name, list(variables), n=1)
+        return f"unknown variable {signal.name!r}" + (f" (did you mean {close[0]!r}?)" if close else "")
+    if (info.get("dir") == "output") != isinstance(signal, Output):
+        return f"{signal.name!r} is declared as {type(signal).__name__} but ammio lists it as {info.get('dir')}"
+    return None
+
+
+def _signal_of(condition: Condition) -> Signal:
+    if not isinstance(condition, Condition):
+        raise TypeError(f"expected a condition on a declared signal, such as brake_status == 1, got {condition!r}")
+    condition.used = True
+    return condition.signal
+
+
+def _seen(condition: Condition, value: Value) -> str:
+    return f"{condition.signal.name} = {value!r}  [{condition}]"
+
+
+def _origin(since: Moment | None) -> tuple[float, str]:
+    """(start of the clock, how the report describes it)."""
+    if since is None:
+        return time.monotonic(), ""
+    if not isinstance(since, Moment):
+        raise TypeError(f"since must be what sut.write(...) returned, got {since!r}")
+    return since.time, f" since {since.what}"
 
 
 def _caller() -> tuple[str, int, str]:

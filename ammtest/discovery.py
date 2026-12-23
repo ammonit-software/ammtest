@@ -14,8 +14,10 @@ from pathlib import Path
 
 from .decorator import META_ATTR, Metadata, registered
 from .imports import local_imports, misloaded_import
+from .signals import declared
 
 SAFE_STATE_FILE = "_safe_state.py"
+SIGNALS_FILE = "_signals.py"
 
 
 class CollectionError(Exception):
@@ -76,6 +78,7 @@ def discover(path: str | Path) -> list[Case]:
             key=lambda f: f.relative_to(root).parts,  # same order on every OS (Windows paths sort caseless)
         )
     safe_states: dict[Path, SafeState | None] = {}
+    declared.clear()
     cases = []
     # Compile helpers from source too: a stale .pyc would not be the file that is hashed.
     pycache_prefix, sys.pycache_prefix = sys.pycache_prefix, tempfile.mkdtemp(prefix="ammtest_")
@@ -92,8 +95,24 @@ def discover(path: str | Path) -> list[Case]:
     return cases
 
 
+def _import_folders(file: Path, root: Path) -> list[Path]:
+    """Where `file` finds its helpers, nearest first.
+
+    Its own folder, the tests root, and any parent folder with shared signals or
+    a safe state: a test imports the same files whether the run is started on
+    the whole suite, on its folder or on the file.
+    """
+    parents = file.parent.parents
+    return [file.parent] + [d for d in parents
+                            if d == root or (d / SIGNALS_FILE).is_file() or (d / SAFE_STATE_FILE).is_file()]
+
+
 def _load_module(file: Path, source: bytes, label: str, root: Path):
     """Execute exactly `source`, the bytes whose hash goes in the report (never a cached .pyc)."""
+    folders = _import_folders(file, root)
+    for folder in reversed(folders):
+        if str(folder) not in sys.path:
+            sys.path.insert(0, str(folder))
     name = "ammtest_suite_" + re.sub(r"\W", "_", label)
     spec = importlib.util.spec_from_file_location(name, file)
     module = importlib.util.module_from_spec(spec)
@@ -103,7 +122,7 @@ def _load_module(file: Path, source: bytes, label: str, root: Path):
     except (Exception, SystemExit) as e:
         sys.modules.pop(name, None)
         raise CollectionError(f"cannot import {label}:\n{''.join(traceback.format_exception(e))}") from e
-    problem = misloaded_import(file, source, root)
+    problem = misloaded_import(source, folders)
     if problem:
         raise CollectionError(f"{file}: {problem}")
     return module
@@ -111,9 +130,6 @@ def _load_module(file: Path, source: bytes, label: str, root: Path):
 
 def _collect(file: Path, root: Path, safe_states: dict) -> list[Case]:
     rel = file.relative_to(root)
-    for folder in (str(root), str(file.parent)):  # lets tests import their helpers
-        if folder not in sys.path:
-            sys.path.insert(0, folder)
     source = file.read_bytes()
     digest = hashlib.sha256(source).hexdigest()
     registered.clear()

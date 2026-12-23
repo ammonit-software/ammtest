@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import sys
 import textwrap
+from pathlib import Path
 
 import pytest
 
@@ -12,11 +13,18 @@ from ammtest.cli import main
 from ammtest.discovery import CollectionError, discover
 from ammtest.runner import run
 
-HEADER = "from ammtest import ammtest, between\n\n"
+HEADER = """\
+from ammtest import Input, Output, ammtest
+
+brake_request = Input("brake_request")
+brake_status = Output("brake_status")
+pressure = Output("pressure")
+
+"""
 
 SAFE_STATE = """
 def safe_state(sut):
-    sut.write("brake_request", 1)
+    sut.write(brake_request, 1)
 """
 
 
@@ -30,15 +38,15 @@ def write(folder, name, body, header=HEADER):
 @pytest.fixture
 def suite(tmp_path):
     tests = tmp_path / "tests"
-    write(tests, "_helpers.py", "def expect_on(sut, var):\n    sut.check(var, 1)\n")
+    write(tests, "_helpers.py", "def expect_on(sut, var):\n    sut.check(var == 1)\n")
     write(tests, "TC_001.py", """
         from _helpers import expect_on
 
         @ammtest(description="brake engages", requirements={"REQ-1": "A"})
         def test_brake(sut):
-            sut.write("brake_request", 1)
-            expect_on(sut, "brake_status")
-            sut.check("pressure", between(80, 120))
+            sut.write(brake_request, 1)
+            expect_on(sut, brake_status)
+            sut.check(pressure.between(80, 120))
 
         def not_a_test(sut):
             raise RuntimeError("must not run")
@@ -46,12 +54,12 @@ def suite(tmp_path):
     write(tests, "sub/TC_002.py", """
         @ammtest(requirements={"REQ-2": "B", "REQ-9": "A"})
         def test_fails(sut):
-            sut.check("brake_status", 0)
-            sut.check("pressure", 100)
+            sut.check(brake_status == 0)
+            sut.check(pressure == 100)
 
         @ammtest()
         def test_error(sut):
-            sut.read("does_not_exist")
+            sut.read(Input("does_not_exist"))
         """)
     write(tests, ".hidden/TC_003.py", "@ammtest()\ndef test_hidden(sut): pass\n")
     return tests
@@ -100,8 +108,8 @@ def test_discover_sha256(suite):
 
 
 def test_discover_nearest_safe_state(suite):
-    write(suite, "_safe_state.py", SAFE_STATE, header="")
-    write(suite, "sub/_safe_state.py", SAFE_STATE + "\n# sub\n", header="")
+    write(suite, "_safe_state.py", SAFE_STATE, header=HEADER)
+    write(suite, "sub/_safe_state.py", SAFE_STATE + "\n# sub\n", header=HEADER)
     by_id = {c.id: c.safe_state.path for c in discover(suite)}
     assert by_id["TC_001.py::test_brake"] == suite / "_safe_state.py"
     assert by_id["sub/TC_002.py::test_fails"] == suite / "sub" / "_safe_state.py"
@@ -125,7 +133,7 @@ def test_collection_errors(tmp_path, body, match):
 
 def test_bad_safe_state_is_a_collection_error(tmp_path):
     write(tmp_path, "t.py", "@ammtest()\ndef test(sut): pass\n")
-    write(tmp_path, "_safe_state.py", "def safe(sut): pass\n", header="")
+    write(tmp_path, "_safe_state.py", "def safe(sut): pass\n", header=HEADER)
     with pytest.raises(CollectionError, match="safe_state\\(sut\\)"):
         discover(tmp_path)
 
@@ -184,7 +192,7 @@ def test_run_fail_and_error(sut_vars, tmp_path, suite, capsys):
     fails = (run_dir / "sub" / "TC_002.test_fails.txt").read_text()
     assert "Checks:         1 passed, 1 failed" in fails
     assert "[1] check: brake_status = 1  [== 0]" in fails
-    assert 'TC_002.py:6  sut.check("brake_status", 0)' in fails
+    assert 'TC_002.py:10  sut.check(brake_status == 0)' in fails
     error = (run_dir / "sub" / "TC_002.test_error.txt").read_text()
     assert "--- EXCEPTION ---" in error and "unknown variable 'does_not_exist'" in error
     assert "TC_002.py" in error and "sut.py" not in error  # only user frames
@@ -195,16 +203,14 @@ def test_run_fail_and_error(sut_vars, tmp_path, suite, capsys):
     assert "unknown variable 'does_not_exist'" in out
 
 
-def test_plain_assert_is_a_fail(ammio, tmp_path):
-    write(tmp_path, "t.py", "@ammtest()\ndef test(sut):\n    assert sut.read('x') == 2, 'x must be 2'\n")
-    ammio.set("x", 1)
-    assert run(tmp_path / "t.py", ammio.endpoint, tmp_path / "results") == 1
+def test_plain_assert_is_a_fail(sut_vars, tmp_path):
+    write(tmp_path, "t.py", "@ammtest()\ndef test(sut):\n    assert sut.read(pressure) == 2, 'must be 2'\n")
+    assert run(tmp_path / "t.py", sut_vars.endpoint, tmp_path / "results") == 1
     assert outputs(tmp_path / "results")[1]["tests"][0]["status"] == "FAIL"
 
 
-def test_connection_loss_aborts_run(ammio, tmp_path):
-    ammio.set("brake_request", 0)
-    write(tmp_path, "_safe_state.py", SAFE_STATE, header="")
+def test_connection_loss_aborts_run(sut_vars, tmp_path):
+    write(tmp_path, "_safe_state.py", SAFE_STATE, header=HEADER)
     write(tmp_path, "t.py", """
         from ammtest import AmmioConnectionError
 
@@ -216,7 +222,7 @@ def test_connection_loss_aborts_run(ammio, tmp_path):
         def test_2(sut):
             pass
         """)
-    assert run(tmp_path / "t.py", ammio.endpoint, tmp_path / "results") == 2
+    assert run(tmp_path / "t.py", sut_vars.endpoint, tmp_path / "results") == 2
     data = outputs(tmp_path / "results")[1]
     assert data["status"] == "ERROR"
     assert data["not_run"] == ["t.py::test_2"]
@@ -269,7 +275,7 @@ def test_run_no_tests(tmp_path):
 
 
 def test_safe_state_before_each_test_and_at_end(sut_vars, tmp_path, suite):
-    write(suite, "_safe_state.py", SAFE_STATE, header="")
+    write(suite, "_safe_state.py", SAFE_STATE, header=HEADER)
     assert run(suite, sut_vars.endpoint, tmp_path / "results") == 1  # TC_002 fails as usual
 
     run_dir, data = outputs(tmp_path / "results")
@@ -284,7 +290,7 @@ def test_safe_state_before_each_test_and_at_end(sut_vars, tmp_path, suite):
 
 
 def test_failing_safe_state_aborts(sut_vars, tmp_path, suite):
-    write(suite, "_safe_state.py", "def safe_state(sut):\n    sut.check('brake_status', 0)\n", header="")
+    write(suite, "_safe_state.py", "def safe_state(sut):\n    sut.check(brake_status == 0)\n", header=HEADER)
     assert run(suite, sut_vars.endpoint, tmp_path / "results") == 2
 
     run_dir, data = outputs(tmp_path / "results")
@@ -298,11 +304,11 @@ def test_failing_safe_state_aborts(sut_vars, tmp_path, suite):
 
 
 def test_ctrl_c_still_applies_safe_state(sut_vars, tmp_path):
-    write(tmp_path, "_safe_state.py", "def safe_state(sut):\n    sut.write('brake_request', 1)\n", header="")
+    write(tmp_path, "_safe_state.py", "def safe_state(sut):\n    sut.write(brake_request, 1)\n", header=HEADER)
     write(tmp_path, "t.py", """
         @ammtest()
         def test_1(sut):
-            sut.write("brake_request", 0)
+            sut.write(brake_request, 0)
             raise KeyboardInterrupt
 
         @ammtest()
@@ -317,12 +323,12 @@ def test_ctrl_c_still_applies_safe_state(sut_vars, tmp_path):
 
 
 def test_failing_final_safe_state_is_an_error(sut_vars, tmp_path):
-    write(tmp_path, "_safe_state.py", "def safe_state(sut):\n    sut.check('brake_request', 0)\n", header="")
+    write(tmp_path, "_safe_state.py", "def safe_state(sut):\n    sut.check(brake_request == 0)\n", header=HEADER)
     write(tmp_path, "t.py", """
         @ammtest()
         def test(sut):
-            sut.write("brake_request", 1)
-            sut.check("pressure", 100)
+            sut.write(brake_request, 1)
+            sut.check(pressure == 100)
         """)
     assert run(tmp_path / "t.py", sut_vars.endpoint, tmp_path / "results") == 2
     data = outputs(tmp_path / "results")[1]
@@ -335,17 +341,16 @@ def test_failing_final_safe_state_is_an_error(sut_vars, tmp_path):
 
 
 @pytest.mark.skipif(shutil.which("git") is None, reason="git not installed")
-def test_git_state_recorded(ammio, tmp_path, capsys):
-    ammio.set("x", 1)
+def test_git_state_recorded(sut_vars, tmp_path, capsys):
     repo = tmp_path / "repo"
-    test_file = write(repo, "t.py", "@ammtest()\ndef test(sut):\n    sut.check('x', 1)\n")
+    test_file = write(repo, "t.py", "@ammtest()\ndef test(sut):\n    sut.check(pressure == 100)\n")
     git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
     subprocess.run([*git, "init", "-q"], check=True)
     subprocess.run([*git, "add", "t.py"], check=True)
     subprocess.run([*git, "commit", "-q", "-m", "test"], check=True)
     head = subprocess.run([*git, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
 
-    assert run(test_file, ammio.endpoint, tmp_path / "r1") == 0
+    assert run(test_file, sut_vars.endpoint, tmp_path / "r1") == 0
     run_dir, data = outputs(tmp_path / "r1")
     assert data["tests"][0]["git"] == {"commit": head, "committed": True}
     assert data["uncommitted_files"] == []
@@ -353,7 +358,7 @@ def test_git_state_recorded(ammio, tmp_path, capsys):
     capsys.readouterr()
 
     test_file.write_text(test_file.read_text() + "# local edit\n")
-    assert run(test_file, ammio.endpoint, tmp_path / "r2") == 0
+    assert run(test_file, sut_vars.endpoint, tmp_path / "r2") == 0
     run_dir, data = outputs(tmp_path / "r2")
     assert data["tests"][0]["git"] == {"commit": head, "committed": False}
     assert len(data["uncommitted_files"]) == 1
@@ -434,14 +439,14 @@ def test_cli_trace_reqs_complete(tmp_path, capsys):
 @pytest.mark.parametrize(
     "body",
     [
-        "async def test(sut):\n    sut.check('pressure', 0)\n",
-        "def test(sut):\n    sut.check('pressure', 0)\n    yield\n",
+        "async def test(sut):\n    sut.check(pressure == 0)\n",
+        "def test(sut):\n    sut.check(pressure == 0)\n    yield\n",
         "def test(sut):\n    raise SystemExit(0)\n",
     ],
     ids=["async", "generator", "sys.exit"],
 )
 def test_test_that_did_not_complete_is_an_error(sut_vars, tmp_path, body):
-    write(tmp_path, "_safe_state.py", SAFE_STATE, header="")
+    write(tmp_path, "_safe_state.py", SAFE_STATE, header=HEADER)
     write(tmp_path, "t.py", "@ammtest()\n" + body)
     assert main(["run", str(tmp_path / "t.py"), "-e", sut_vars.endpoint, "-r", str(tmp_path / "results")]) == 1
     data = outputs(tmp_path / "results")[1]
@@ -450,7 +455,7 @@ def test_test_that_did_not_complete_is_an_error(sut_vars, tmp_path, body):
 
 
 def test_async_safe_state_is_a_failure(sut_vars, tmp_path):
-    write(tmp_path, "_safe_state.py", "async def safe_state(sut):\n    sut.write('brake_request', 1)\n", header="")
+    write(tmp_path, "_safe_state.py", "async def safe_state(sut):\n    sut.write(brake_request, 1)\n", header=HEADER)
     write(tmp_path, "t.py", "@ammtest()\ndef test(sut): pass\n")
     assert run(tmp_path / "t.py", sut_vars.endpoint, tmp_path / "results") == 2
 
@@ -511,8 +516,8 @@ def test_ctrl_c_during_safe_state_still_applies_it_at_the_end(sut_vars, tmp_path
             calls.append(1)
             if len(calls) == 1:
                 raise KeyboardInterrupt
-            sut.write("brake_request", 1)
-        """, header="")
+            sut.write(brake_request, 1)
+        """, header=HEADER)
     write(tmp_path, "t.py", "@ammtest()\ndef test(sut): pass\n")
     assert run(tmp_path / "t.py", sut_vars.endpoint, tmp_path / "results") == 2
     data = outputs(tmp_path / "results")[1]
@@ -523,8 +528,8 @@ def test_ctrl_c_during_safe_state_still_applies_it_at_the_end(sut_vars, tmp_path
 
 @pytest.mark.parametrize("error, message", [(OSError("disk full"), "disk full"), (KeyboardInterrupt(), "interrupted")])
 def test_safe_state_is_applied_when_evidence_breaks(sut_vars, tmp_path, monkeypatch, capsys, error, message):
-    write(tmp_path, "_safe_state.py", SAFE_STATE, header="")
-    write(tmp_path, "t.py", "@ammtest()\ndef test(sut):\n    sut.write('brake_request', 0)\n")
+    write(tmp_path, "_safe_state.py", SAFE_STATE, header=HEADER)
+    write(tmp_path, "t.py", "@ammtest()\ndef test(sut):\n    sut.write(brake_request, 0)\n")
 
     def broken(*args):
         raise error
@@ -544,11 +549,11 @@ def test_test_may_change_the_working_directory(sut_vars, tmp_path, monkeypatch):
         @ammtest()
         def test_1(sut):
             os.chdir("..")
-            sut.check("pressure", 100)
+            sut.check(pressure == 100)
 
         @ammtest()
         def test_2(sut):
-            sut.check("pressure", 100)
+            sut.check(pressure == 100)
         """)
     assert run("t.py", sut_vars.endpoint) == 0
     assert outputs(tmp_path / "results")[1]["totals"]["passed"] == 2
@@ -566,7 +571,7 @@ def test_unusable_paths_exit_2(sut_vars, tmp_path, capsys):
 # --- the evidence proves what it claims -------------------------------------------
 
 
-@pytest.mark.parametrize("body", ["pass", "assert sut.read('pressure') == 100"])
+@pytest.mark.parametrize("body", ["pass", "assert sut.read(pressure) == 100"])
 def test_test_without_checks_is_an_error(sut_vars, tmp_path, body):
     write(tmp_path, "t.py", f"@ammtest()\ndef test(sut):\n    {body}\n")
     assert run(tmp_path, sut_vars.endpoint, tmp_path / "results") == 1
@@ -584,14 +589,14 @@ def test_helper_files_are_identified(sut_vars, tmp_path):
     write(tests, "_lazy.py", "Z = 1\n", header="")
     write(tests, "_for_safe_state.py", "", header="")
     write(tests, "_unused.py", "", header="")
-    write(tests, "_safe_state.py", "import _for_safe_state\n" + SAFE_STATE, header="")
+    write(tests, "_safe_state.py", "import _for_safe_state\n" + SAFE_STATE, header=HEADER)
     write(tests, "t.py", """
         import _direct
 
         @ammtest()
         def test(sut):
             from _lazy import Z
-            sut.check("pressure", 100)
+            sut.check(pressure == 100)
         """)
     assert run(tests, sut_vars.endpoint, tmp_path / "results") == 0
     run_dir, data = outputs(tmp_path / "results")
@@ -606,7 +611,7 @@ def test_helper_files_are_identified(sut_vars, tmp_path):
 def test_uncommitted_helper_is_flagged(sut_vars, tmp_path, capsys):
     repo = tmp_path / "repo"
     write(repo, "_git_helper.py", "X = 100\n", header="")
-    write(repo, "t.py", "from _git_helper import X\n\n@ammtest()\ndef test(sut):\n    sut.check('pressure', X)\n")
+    write(repo, "t.py", "from _git_helper import X\n\n@ammtest()\ndef test(sut):\n    sut.check(pressure == X)\n")
     git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
     for args in (["init", "-q"], ["add", "."], ["commit", "-q", "-m", "test"]):
         subprocess.run([*git, *args], check=True)
@@ -640,11 +645,11 @@ def test_requirement_verdicts(sut_vars, tmp_path):
     write(tmp_path, "t.py", """
         @ammtest(requirements={"R-ok": "A", "R-mixed": "A"})
         def test_1(sut):
-            sut.check("pressure", 100)
+            sut.check(pressure == 100)
 
         @ammtest(requirements={"R-mixed": "A"})
         def test_2(sut):
-            sut.check("pressure", 0)
+            sut.check(pressure == 0)
 
         @ammtest(requirements={"R-error": "A"})
         def test_3(sut):
@@ -652,7 +657,7 @@ def test_requirement_verdicts(sut_vars, tmp_path):
 
         @ammtest(requirements={"R-ok-late": "A", "R-mixed": "A"})
         def test_4(sut):
-            sut.check("pressure", 100)
+            sut.check(pressure == 100)
         """)
     assert run(tmp_path, sut_vars.endpoint, tmp_path / "results") == 2
     run_dir, data = outputs(tmp_path / "results")
@@ -663,7 +668,7 @@ def test_requirement_verdicts(sut_vars, tmp_path):
 
 
 def test_verify(sut_vars, tmp_path, suite, capsys):
-    write(suite, "_safe_state.py", SAFE_STATE, header="")
+    write(suite, "_safe_state.py", SAFE_STATE, header=HEADER)
     assert run(suite, sut_vars.endpoint, tmp_path / "results") == 1
     run_dir, _ = outputs(tmp_path / "results")
     digest = hashlib.sha256((run_dir / "results.json").read_bytes()).hexdigest()
@@ -685,3 +690,120 @@ def test_verify(sut_vars, tmp_path, suite, capsys):
     (run_dir / "results.json").write_text("{}")
     assert main(["verify", str(run_dir)]) == 1
     assert main(["verify", str(tmp_path / "nowhere")]) == 2
+
+
+# --- signals ----------------------------------------------------------------------
+
+
+def test_wrong_signals_stop_the_run_before_the_rig_moves(sut_vars, tmp_path, capsys):
+    write(tmp_path, "_safe_state.py", SAFE_STATE)
+    write(tmp_path, "_signals.py", """
+        from ammtest import Input, Output
+        typo = Output("brake_stauts")
+        wrong_direction = Input("pressure")
+        """, header="")
+    write(tmp_path, "t.py", "import _signals\n\n@ammtest()\ndef test(sut): pass\n")
+    assert main(["run", str(tmp_path), "-e", sut_vars.endpoint, "-r", str(tmp_path / "results")]) == 2
+    err = capsys.readouterr().err
+    assert "unknown variable 'brake_stauts' (did you mean 'brake_status'?)" in err
+    assert "'pressure' is declared as Input but ammio lists it as output" in err
+    assert sut_vars.writes() == []
+    assert not (tmp_path / "results").exists()
+
+
+@pytest.mark.parametrize("path", ["", "brakes", "brakes/t.py"])
+def test_shared_signals_are_found_from_any_starting_point(sut_vars, tmp_path, path):
+    tests = tmp_path / "tests"
+    write(tests, "_signals.py", "from ammtest import Input, Output\n"
+          "request = Input('brake_request')\np = Output('pressure')\n", header="")
+    write(tests, "_safe_state.py", "from _signals import request\n\ndef safe_state(sut):\n    sut.write(request, 0)\n",
+          header="")
+    write(tests, "brakes/t.py", "from _signals import p\n\n@ammtest()\ndef test(sut):\n    sut.check(p == 100)\n")
+    assert run(tests / path, sut_vars.endpoint, tmp_path / "results") == 0
+
+
+def test_generate_signals(ammio, tmp_path, capsys):
+    ammio.define("brake_status", 1, type="uint8", dir="output")
+    ammio.define("plc/valve.1", 0, type="int16")
+    ammio.define("plc.valve/1", 0, type="int16")
+    ammio.define("class", 0)
+    ammio.define("1st", 0)
+    path = tmp_path / "_signals.py"
+    assert main(["vars", "-e", ammio.endpoint, "--signals", str(path)]) == 0
+    text = path.read_text()
+    namespace: dict = {}
+    exec(text, namespace)
+    signals = {k: repr(v) for k, v in namespace.items() if repr(v).startswith(("Input(", "Output("))}
+    assert signals == {
+        "brake_status": "Output('brake_status')", "plc_valve_1": "Input('plc.valve/1')",
+        "plc_valve_1_2": "Input('plc/valve.1')", "v_class": "Input('class')", "v_1st": "Input('1st')"}
+    assert "brake_status = Output('brake_status')  # uint8" in text
+
+    assert main(["vars", "-e", ammio.endpoint, "--signals", str(path)]) == 0  # regenerating is fine
+    path.write_text("mine = 1\n")
+    assert main(["vars", "-e", ammio.endpoint, "--signals", str(path)]) == 2
+    assert path.read_text() == "mine = 1\n"
+    assert "not overwritten" in capsys.readouterr().err
+
+
+def test_require_stops_the_test(sut_vars, tmp_path, capsys):
+    write(tmp_path, "t.py", """
+        @ammtest()
+        def test_stops(sut):
+            sut.require(brake_status == 0)
+            sut.write(brake_request, 7)
+
+        @ammtest()
+        def test_only_preconditions(sut):
+            sut.require(brake_status == 1)
+        """)
+    assert run(tmp_path, sut_vars.endpoint, tmp_path / "results") == 1
+    run_dir, data = outputs(tmp_path / "results")
+    assert [t["status"] for t in data["tests"]] == ["FAIL", "ERROR"]  # preconditions alone verify nothing
+    assert sut_vars.writes() == []
+    report = (run_dir / "t.test_stops.txt").read_text()
+    assert "[1] require: brake_status = 1  [== 0]" in report and "EXCEPTION" not in report
+
+
+def test_failed_require_in_safe_state_stops_the_run(sut_vars, tmp_path):
+    write(tmp_path, "_safe_state.py", "def safe_state(sut):\n    sut.require(brake_status == 0)\n")
+    write(tmp_path, "t.py", "@ammtest()\ndef test(sut): pass\n")
+    assert run(tmp_path, sut_vars.endpoint, tmp_path / "results") == 2
+    assert "1 check(s) failed: require:" in outputs(tmp_path / "results")[1]["aborted"]
+
+
+def test_example_suite_runs(ammio, tmp_path, monkeypatch):
+    ammio.define("brake_request", 0, type="uint8")
+    ammio.define("brake_status", 0, type="uint8", dir="output")
+    ammio.define("brake_pressure", 0, type="float32", dir="output")
+    handle = ammio._handle
+
+    def brake(req):
+        reply = handle(req)
+        if req.get("cmd") == "write":
+            ammio.set("brake_status", req["value"])
+            ammio.set("brake_pressure", 100 * req["value"])
+        return reply
+
+    monkeypatch.setattr(ammio, "_handle", brake)
+    examples = Path(__file__).parent.parent / "examples"
+    assert run(examples, ammio.endpoint, tmp_path / "results") == 0
+
+
+def test_condition_that_was_never_checked_is_an_error(sut_vars, tmp_path, capsys):
+    write(tmp_path, "t.py", """
+        AT_MODULE_LEVEL = pressure > 0
+
+        @ammtest()
+        def test_forgot_check(sut):
+            sut.check(pressure == 100)
+            brake_status == 0
+
+        @ammtest()
+        def test_fine(sut):
+            ok = pressure == 100
+            sut.check(ok)
+        """)
+    assert run(tmp_path, sut_vars.endpoint, tmp_path / "results") == 1
+    assert [t["status"] for t in outputs(tmp_path / "results")[1]["tests"]] == ["ERROR", "PASS"]
+    assert "never checked (missing sut.check?): brake_status == 0" in capsys.readouterr().out
