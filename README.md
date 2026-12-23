@@ -308,21 +308,27 @@ Configuration management of the evidence:
 - **Deterministic evidence.** Report text comes from explicit condition objects, never from parsing source code. Values are logged as ammio actually stores them.
 - **Verified.** The framework has its own test suite (`uv run pytest`), run against an in-process fake ammio that mirrors the ammio v0.5.0 protocol (error codes, directions, C-cast storage). CI runs it on Linux and Windows, with Python 3.12 and 3.13.
 
-## Migrating from 0.2
+## Migrating from 0.1
 
-Generate the signals with `ammtest vars --signals tests/_signals.py`, import the ones each test uses, and change the calls. Tests that still use quoted names are reported as ERROR.
+Generate the signals with `ammtest vars --signals tests/_signals.py`, import the ones each test uses (`from _signals import x`), and change the calls:
 
-| 0.2 | 0.3 |
+| 0.1 | 0.3 |
 |-----|-----|
-| `sut.write("x", 1)` / `sut.read("x")` | `sut.write(x, 1)` / `sut.read(x)` |
-| `sut.check("x", 1)` | `sut.check(x == 1)` |
-| `sut.check("x", lt(5))`, also `ne` `le` `gt` `ge` | `sut.check(x < 5)` |
-| `sut.check("x", between(80, 120))` | `sut.check(x.between(80, 120))` |
-| `sut.check("x", approx(3.3, tol=0.1))` | `sut.check(x.approx(3.3, tol=0.1))` |
-| `sut.check("x", Condition(fn, "is even"))` | `sut.check(x.satisfies(fn, "is even"))` |
-| `sut.check_until("x", 1, timeout=1)`, also `check_stable`, `check_at` | `sut.check_until(x == 1, timeout=1)` |
-| `assert sut.check_until("x", 1, timeout=1)` | `sut.require(x == 1, timeout=1)` |
-| test that makes no `sut.check*` call: PASS | ERROR |
+| `def test(cl: AmmioClient, th: AmmTestHelper)` | `def test(sut)` |
+| `cl.write("x", 1)` / `cl.read("x")` | `sut.write(x, 1)` / `sut.read(x)` |
+| `th.check("x", lambda v: v == 1)` | `sut.check(x == 1)` |
+| `th.check("x", lambda v: 80 <= v <= 120)` | `sut.check(x.between(80, 120))` |
+| `th.check("x", fn)`, any other function | `sut.check(x.satisfies(fn, "description"))` |
+| `th.check_until / check_stable / check_at` | same names on `sut`, with a condition: `sut.check_until(x == 1, timeout=1)` |
+| `th.wait` | `sut.wait` |
+| `requirements=[{"req": "REQ-1", "baseline": "A"}]` | `requirements={"REQ-1": "A"}` |
+| `version="0.1.0"` | removed: the file hash and git commit identify the test |
+| `ammtest trace-tests <path>` | `ammtest trace <path>` |
+| `ammtest trace-reqs <path> --reqs=f.csv --col=1` | `ammtest trace <path> --reqs f.csv --col 1` |
+| `--tests-root`, `--output` | removed (redirect output with `>` if needed) |
+| exit code always 0 | 0 pass, 1 failed, 2 could not run |
+
+Version 0.2 was never published. If you used it from the repository: quoted names become signals, `lt(5)`, `between(...)` and `approx(...)` become `x < 5`, `x.between(...)` and `x.approx(...)`, and `assert sut.check_until(...)` becomes `sut.require(...)`.
 
 ## Development
 
