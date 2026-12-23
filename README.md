@@ -124,17 +124,17 @@ A test is a function decorated with `@ammtest` that takes one argument, `sut`. I
 
 - **Checks are soft.** A failed check is logged and recorded, and the test goes on. The test FAILs at the end if any check failed, and the report lists each failure with `file:line`.
 - **Every check returns `True`/`False`.** To stop the test when a precondition fails, write `assert sut.check_until(...)`.
-- **Timed checks sample every 10 ms** (`interval=` to change it). Measured times have that resolution plus one ammio round trip. They can never be finer than the bus cycle of ammio's interface (`period_ms`, 100 ms by default).
+- **Timed checks sample every 10 ms** (`interval=` to change it). Measured times have that resolution plus one ammio round trip. They can never be finer than the bus cycle set in ammio's config (`period_ms`, 100 ms by default).
 
 ### Variables are checked against ammio's variable table
 
-A value that ammio would silently corrupt is never written. These cases fail the test as ERROR before anything is sent:
+A write that can't be stored correctly never reaches the SUT. These cases fail the test as ERROR, and ammtest catches them before sending anything:
 
 - **Unknown names:** `unknown variable 'brake_stauts' (did you mean 'brake_status'?)`
 - **Writing a SUT output:** outputs are read-only.
-- **Values the type can't hold.** ammio stores values with a plain C cast, so without this check:
-  - `300` written to a `uint8` would be stored as `44`;
-  - `1.7` written to an `int16` would be stored as `1`.
+- **Values the type can't hold:** for example `300` to a `uint8`, or `1.7` to an `int16`.
+
+ammio v0.6.0 and later also reject values that don't fit (error code `6`). Earlier versions store them with a plain C cast (`300` becomes `44`, `1.7` becomes `1`) and report no error, so with those versions ammtest's check is the only protection.
 
 When the stored value differs from the written one, the log shows both:
 
@@ -163,7 +163,7 @@ Each condition describes itself in the report, so the evidence reads the same wh
 
 ammio keeps the last value it received for each output. If the bus or the SUT goes silent, `read` keeps returning that last value, and a test could pass against data that is minutes old.
 
-Every reply from ammio carries the time the value was last received from the SUT, and ammtest checks it on every read of an output:
+ammio's reply to each `read` of an output carries the time the value was last received from the SUT, and ammtest checks it every time:
 
 ```
 StaleValueError: 'brake_status' is stale: last received from the SUT 5.006s ago (max age 1.0s)
@@ -247,7 +247,7 @@ Configuration management of the evidence:
 
 - **Small and reviewable.** About 1,300 lines including docstrings, a single runtime dependency (`pynng`), and no plugins or hidden configuration.
 - **Deterministic evidence.** Report text comes from explicit condition objects, never from parsing source code. Values are logged as ammio actually stores them.
-- **Verified.** The framework has its own test suite (`uv run pytest`), run against an in-process fake ammio that mirrors ammio's protocol (error codes, directions, C-cast storage). CI runs it on Linux and Windows, with Python 3.12 and 3.13.
+- **Verified.** The framework has its own test suite (`uv run pytest`), run against an in-process fake ammio that mirrors the ammio v0.5.0 protocol (error codes, directions, C-cast storage). CI runs it on Linux and Windows, with Python 3.12 and 3.13.
 
 ## Migrating from 0.1
 
