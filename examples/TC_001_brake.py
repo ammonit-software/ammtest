@@ -9,6 +9,7 @@ from ammtest import ammtest
 )
 def test_brake_engages(sut):
     sut.require(brake_status == 0)
+    sut.require(brake_pressure < 80, timeout=1.0)
 
     request = sut.write(brake_request, 1)
     sut.check_until(brake_status == 1, timeout=0.5, since=request)

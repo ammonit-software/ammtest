@@ -350,3 +350,98 @@ def test_strings_and_results_are_refused_with_a_hint(ammio, sut):
     for wrong in ("x", True, Input("x")):
         with pytest.raises(TypeError, match="expected a condition"):
             sut.check(wrong)
+
+
+@pytest.mark.parametrize("check", [
+    lambda sut, cond, t: sut.check_until(cond, timeout=0.3, since=t),
+    lambda sut, cond, t: sut.check_at(cond, at=0.1, tolerance=0.2, since=t),
+], ids=["check_until", "check_at"])
+def test_already_true_before_the_stimulus_is_not_its_effect(ammio, sut, check):
+    ammio.define("cmd", 0)
+    ammio.define("x", 1, dir="output")
+    x = Output("x")
+    sut.read(x)
+    moment = sut.write(Input("cmd"), 1)
+    assert not check(sut, x == 1, moment)
+    assert "already true before cmd = 1 (last seen: 1)" in sut.failures[0].message
+
+    # seen false after the stimulus: a real transition
+    ammio.set("x", 0)
+    ammio.set_later(0.05, "x", 1)
+    assert check(sut, x == 1, sut.write(Input("cmd"), 1))
+    # proven false before the stimulus
+    ammio.set("x", 0)
+    sut.require(x == 0)
+    moment = sut.write(Input("cmd"), 1)
+    ammio.set("x", 1)
+    assert check(sut, x == 1, moment)
+    assert len(sut.failures) == 1
+
+
+def test_snapshot_is_the_starting_point(ammio, sut):
+    ammio.define("cmd", 0)
+    ammio.define("x", 1, dir="output")
+    sut._snapshot()
+    assert not sut.check_until(Output("x") == 1, timeout=0.1, since=sut.write(Input("cmd"), 1))
+
+
+# --- sut: holding -----------------------------------------------------------------
+
+
+@pytest.fixture
+def lamp(ammio):
+    ammio.define("lamp", 1, dir="output")
+    ammio.define("x", 0)
+    return Output("lamp")
+
+
+def test_holding_passes(ammio, sut, lamp):
+    ammio.set_later(0.1, "x", 1)
+    with sut.holding(lamp == 1):
+        assert sut.check_until(Input("x") == 1, timeout=1.0)
+        sut.wait(0.1)
+    assert sut.passed == 2 and sut.failures == []
+    found = re.search(r"lamp = 1  \[== 1\]  held for (\S+)s \((\d+) samples, \d+ SUT updates, max gap", sut.lines[-1])
+    assert float(found[1]) >= 0.2 and int(found[2]) > 5
+
+
+@pytest.mark.parametrize("step", [
+    lambda sut: sut.check_until(Input("x") == 1, timeout=0.3),
+    lambda sut: sut.check_stable(Input("x") == 0, duration=0.3),
+    lambda sut: sut.check_at(Input("x") == 1, at=0.3),
+    lambda sut: sut.wait(0.3),
+], ids=["check_until", "check_stable", "check_at", "wait"])
+def test_holding_catches_a_glitch_during_any_step(ammio, sut, lamp, step):
+    ammio.set_later(0.1, "lamp", 0)
+    ammio.set_later(0.2, "lamp", 1)  # true again at the end of the block
+    with sut.holding(lamp == 1):
+        step(sut)  # STEP-LINE
+    (failure,) = [f for f in sut.failures if f.message.startswith("holding: ")]
+    assert "lamp = 0  [== 1]  broke after 0.1" in failure.message
+
+
+def test_holding_is_checked_at_both_ends(ammio, sut, lamp):
+    with sut.holding(lamp == 0):
+        pass
+    with sut.holding(lamp == 1):
+        ammio.set("lamp", 0)
+    assert [f.message.split("  broke")[0] for f in sut.failures] == [
+        "holding: lamp = 1  [== 0]", "holding: lamp = 0  [== 1]"]
+    assert "with sut.holding" in sut.failures[0].source
+
+
+def test_holding_gives_no_pass_when_the_test_stops(ammio, sut, lamp):
+    with pytest.raises(PreconditionFailed):
+        with sut.holding(lamp == 1):
+            sut.require(Input("x") == 5)
+    assert sut.passed == 0
+    assert "no verdict" in sut.lines[-1]
+    sut.wait(0)
+    assert sut._held == []
+
+
+def test_nested_holding(ammio, sut, lamp):
+    ammio.set_later(0.05, "x", 1)
+    with sut.holding(lamp == 1), sut.holding(Input("x") == 0):
+        sut.wait(0.15)
+    assert sut.passed == 1 and len(sut.failures) == 1

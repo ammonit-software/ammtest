@@ -8,7 +8,7 @@ import struct
 import sys
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from .client import AmmioClient, AmmioError, StaleValueError, Value
 from .signals import Condition, Input, Output, Signal
@@ -102,6 +102,67 @@ class Moment:
 
     time: float  # time.monotonic()
     what: str
+    before: dict[str, Value] = field(default_factory=dict, repr=False)  # last value seen of each signal by then
+
+
+class _Span:
+    """What "held for the whole time" rests on: between samples, and between SUT updates, nothing is known."""
+
+    def __init__(self, signal: Signal):
+        self._output = isinstance(signal, Output)
+        self._start = self._last = time.monotonic()
+        self._samples, self._gap, self._stamps = 0, 0.0, set()
+
+    def add(self, at: float, stamp: int | None) -> None:
+        """Count a sample taken at monotonic time `at`."""
+        self._samples += 1
+        self._gap, self._last = max(self._gap, at - self._last), at
+        self._stamps.add(stamp)
+
+    def elapsed(self) -> float:
+        return self._last - self._start
+
+    def __str__(self) -> str:
+        updates = f", {len(self._stamps) - 1} SUT updates" if self._output else ""
+        return f"({self._samples} samples{updates}, max gap {self._gap:.3f}s)"
+
+
+class _Holding:
+    """`with sut.holding(condition):` see Sut.holding."""
+
+    def __init__(self, sut: "Sut", condition: Condition):
+        self._sut = sut
+        self._condition = condition
+
+    def __enter__(self) -> None:
+        self._signal = _signal_of(self._condition)
+        self._sut._info(self._signal)
+        self._sut._log(f"HOLD   {self._signal.name}  [{self._condition}]  from here")
+        self._span = _Span(self._signal)
+        self._sut._held.append(self)
+        self.sample()
+
+    def sample(self) -> None:
+        """One more sample; the first one that does not hold is the failure, and ends the monitoring."""
+        at = time.monotonic()
+        value, stamp = self._sut._sample(self._signal)
+        self._span.add(at, stamp)
+        self._seen = _seen(self._condition, value)
+        if not self._condition.holds(value):
+            self._sut._held.remove(self)
+            self._sut._verdict("holding", False, f"{self._seen}  broke after {self._span.elapsed():.3f}s")
+
+    def __exit__(self, exc_type, *_) -> None:
+        if self not in self._sut._held:
+            return  # already failed
+        if exc_type is None:
+            self.sample()
+        if self in self._sut._held:
+            self._sut._held.remove(self)
+            if exc_type is None:
+                self._sut._verdict("holding", True, f"{self._seen}  held for {self._span.elapsed():.3f}s {self._span}")
+            else:
+                self._sut._log(f"NOTE   {self._signal.name}  [{self._condition}]  no verdict: the test stopped")
 
 
 class PreconditionFailed(Exception):
@@ -130,6 +191,8 @@ class Sut:
         self._log = log
         self.max_age = max_age
         self._vars: dict[str, dict] = {}  # ammio's variable table, fetched on first use
+        self._last: dict[str, Value] = {}  # last value seen of each signal
+        self._held: list[_Holding] = []  # conditions being monitored by `with sut.holding(...)`
         self.failures: list[Failure] = []
         self.passed = 0
 
@@ -145,10 +208,12 @@ class Sut:
         if not isinstance(signal, Input):
             raise AmmioError(f"cannot write {signal.name!r}: it is a SUT output (read-only)")
         stored = stored_value(signal.name, info.get("type"), value)
-        moment = Moment(time.monotonic(), f"{signal.name} = {value!r}")  # before sending: never flatters the SUT
+        # Taken before sending, so a measured time never flatters the SUT.
+        moment = Moment(time.monotonic(), f"{signal.name} = {value!r}", dict(self._last))
         self._client.write(signal.name, value)
         note = "" if repr(stored) == repr(value) else f"  (stored as {info.get('type')} {stored!r})"
         self._log(f"WRITE  {moment.what}{note}")
+        self._sample_held()
         return moment
 
     def read(self, signal: Signal) -> Value:
@@ -161,7 +226,10 @@ class Sut:
         """Sleep for `seconds`."""
         require_nonneg(seconds=seconds)
         self._log(f"WAIT   {seconds}s")
-        time.sleep(seconds)
+        end = time.monotonic() + seconds
+        while self._held and (left := end - time.monotonic()) > 0:
+            self._pause(min(POLL_INTERVAL, left))
+        time.sleep(max(0.0, end - time.monotonic()))
 
     def log(self, message: str) -> None:
         """Add a note to the report (test step, rationale, ...)."""
@@ -188,7 +256,11 @@ class Sut:
 
     def check_until(self, condition: Condition, timeout: float, since: Moment | None = None,
                     interval: float = POLL_INTERVAL) -> bool:
-        """`condition` holds at some point within `timeout` seconds."""
+        """`condition` holds at some point within `timeout` seconds.
+
+        With `since`, it must become true after that stimulus: it fails if it
+        was already true when the stimulus was sent.
+        """
         return self._verdict("check_until", *self._wait_for(condition, timeout, since, interval))
 
     def check_stable(self, condition: Condition, duration: float, interval: float = POLL_INTERVAL) -> bool:
@@ -196,44 +268,55 @@ class Sut:
         require_nonneg(duration=duration, interval=interval)
         signal = _signal_of(condition)
         self._info(signal)  # fetch the variable table before the clock starts
-        samples, gap, previous, stamps = 0, 0.0, 0.0, set()
-        start = time.monotonic()
+        span = _Span(signal)
         while True:
-            elapsed = time.monotonic() - start  # taken before the read: last sample is at/after `duration`
+            at = time.monotonic()  # taken before the read: last sample is at/after `duration`
             value, stamp = self._sample(signal)
-            samples, gap, previous = samples + 1, max(gap, elapsed - previous), elapsed
-            stamps.add(stamp)
+            span.add(at, stamp)
+            elapsed = span.elapsed()
             if not condition.holds(value):
                 return self._verdict(
                     "check_stable", False,
                     f"{_seen(condition, value)}  broke after {elapsed:.3f}s (required {duration}s)",
                 )
             if elapsed >= duration:
-                # What the claim rests on: between samples, and between SUT updates, nothing is known.
-                updates = f", {len(stamps) - 1} SUT updates" if isinstance(signal, Output) else ""
                 return self._verdict(
-                    "check_stable", True,
-                    f"{_seen(condition, value)}  held for {duration}s "
-                    f"({samples} samples{updates}, max gap {gap:.3f}s)",
-                )
-            time.sleep(min(interval, duration - elapsed))
+                    "check_stable", True, f"{_seen(condition, value)}  held for {duration}s {span}")
+            self._pause(min(interval, duration - elapsed))
+
+    def holding(self, condition: Condition) -> _Holding:
+        """Check that `condition` holds during everything inside a `with` block.
+
+            with sut.holding(warning_lamp == 1):
+                request = sut.write(brake_request, 1)
+                sut.check_until(brake_status == 1, timeout=0.5, since=request)
+
+        It is sampled between the samples of the checks and waits in the block,
+        and at its start and end. The report gives the largest gap.
+        """
+        return _Holding(self, condition)
 
     def check_at(self, condition: Condition, at: float, tolerance: float = 0.1, since: Moment | None = None,
                  interval: float = POLL_INTERVAL) -> bool:
         """`condition` starts to hold at `at` +- `tolerance` seconds.
 
-        Already holding at the first sample counts as starting at that moment.
+        Without `since`, already holding at the first sample counts as starting
+        at that moment. With `since`, it fails if it was already true when the
+        stimulus was sent.
         """
         require_nonneg(at=at, tolerance=tolerance, interval=interval)
         signal = _signal_of(condition)
         self._info(signal)
         start, origin = _origin(since)
         window = f"expected {at}s +- {tolerance}s{origin}"
+        already = _already_true(condition, since)
         while True:
             value, _ = self._sample(signal)
             elapsed = time.monotonic() - start
             seen = _seen(condition, value)
             if condition.holds(value):
+                if already:
+                    return self._verdict("check_at", False, f"{seen}  {already}")
                 if elapsed < at - tolerance:
                     return self._verdict("check_at", False, f"{seen}  too early: {elapsed:.3f}s ({window})")
                 if elapsed <= at + tolerance:
@@ -242,7 +325,8 @@ class Sut:
             if elapsed >= at + tolerance:
                 return self._verdict(
                     "check_at", False, f"{seen}  no transition by {at + tolerance:.3f}s ({window})")
-            time.sleep(min(interval, at + tolerance - elapsed))
+            already = None  # seen false after the stimulus
+            self._pause(min(interval, at + tolerance - elapsed))
 
     # --- internals -------------------------------------------------------
 
@@ -253,11 +337,14 @@ class Sut:
         signal = _signal_of(condition)
         self._info(signal)  # fetch the variable table before the clock starts
         start, origin = _origin(since)
+        already = _already_true(condition, since)
         while True:
             value, _ = self._sample(signal)
             elapsed = time.monotonic() - start
             seen = _seen(condition, value)
             if condition.holds(value):
+                if already:
+                    return False, f"{seen}  {already}"
                 if not timeout:
                     return True, seen
                 if elapsed <= timeout:
@@ -265,7 +352,18 @@ class Sut:
                 return False, f"{seen}  too late: first seen after {elapsed:.3f}s (timeout {timeout}s{origin})"
             if elapsed >= timeout:
                 return False, f"{seen}  not reached within {timeout}s{origin}" if timeout else seen
-            time.sleep(min(interval, timeout - elapsed))
+            already = None  # seen false after the stimulus
+            self._pause(min(interval, timeout - elapsed))
+
+    def _pause(self, seconds: float) -> None:
+        """Sleep between samples, using the time to sample the `holding` conditions."""
+        end = time.monotonic() + seconds
+        self._sample_held()
+        time.sleep(max(0.0, end - time.monotonic()))
+
+    def _sample_held(self) -> None:
+        for held in list(self._held):
+            held.sample()
 
     def _info(self, signal: Signal) -> dict:
         """ammio's description of `signal`; a wrong name or direction is refused."""
@@ -284,6 +382,7 @@ class Sut:
         value, stamp = self._client.read_sample(signal.name)
         if self.max_age and isinstance(signal, Output):
             check_fresh(signal.name, stamp, self.max_age)
+        self._last[signal.name] = value
         return value, stamp
 
     def _snapshot(self) -> list[tuple[str, str, str, str, str]]:
@@ -296,6 +395,7 @@ class Sut:
         rows = []
         for var_id, info in sorted(self._vars.items()):
             value, stamp = self._client.read_sample(var_id)
+            self._last[var_id] = value
             freshness = ""
             if info.get("dir") == "output":
                 age = value_age(stamp)
@@ -343,6 +443,15 @@ def _signal_of(condition: Condition) -> Signal:
 
 def _seen(condition: Condition, value: Value) -> str:
     return f"{condition.signal.name} = {value!r}  [{condition}]"
+
+
+def _already_true(condition: Condition, since: Moment | None) -> str | None:
+    """Why the stimulus cannot be shown to have caused `condition`, if it was already true by then."""
+    name = condition.signal.name
+    if since is None or name not in since.before or not condition.holds(since.before[name]):
+        return None
+    return (f"already true before {since.what} (last seen: {since.before[name]!r}), so not shown to be its effect; "
+            "sut.require the opposite before the stimulus")
 
 
 def _origin(since: Moment | None) -> tuple[float, str]:

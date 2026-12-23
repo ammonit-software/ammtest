@@ -807,3 +807,14 @@ def test_condition_that_was_never_checked_is_an_error(sut_vars, tmp_path, capsys
     assert run(tmp_path, sut_vars.endpoint, tmp_path / "results") == 1
     assert [t["status"] for t in outputs(tmp_path / "results")[1]["tests"]] == ["ERROR", "PASS"]
     assert "never checked (missing sut.check?): brake_status == 0" in capsys.readouterr().out
+
+
+def test_holding_without_with_is_an_error(sut_vars, tmp_path, capsys):
+    write(tmp_path, "t.py", """
+        @ammtest()
+        def test(sut):
+            sut.holding(brake_status == 1)
+            sut.check(pressure == 100)
+        """)
+    assert run(tmp_path, sut_vars.endpoint, tmp_path / "results") == 1
+    assert "never checked" in capsys.readouterr().out

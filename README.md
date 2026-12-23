@@ -50,6 +50,7 @@ from ammtest import ammtest
 )
 def test_brake_engages(sut):
     sut.require(brake_status == 0)
+    sut.require(brake_pressure < 80, timeout=1.0)
 
     request = sut.write(brake_request, 1)
     sut.check_until(brake_status == 1, timeout=0.5, since=request)
@@ -118,6 +119,7 @@ The evidence report (`results/<date_time>/TC_001_brake.test_brake_engages.txt`):
 --- LOG ---
 
 16:03:49.112    +0.000s  MET    brake_status = 0  [== 0]
+16:03:49.112    +0.000s  MET    brake_pressure = 0.0  [< 80]  after 0.000s (timeout 1.0s)
 16:03:49.113    +0.001s  WRITE  brake_request = 1
 16:03:49.320    +0.208s  PASS   brake_status = 1  [== 1]  after 0.207s (timeout 0.5s since brake_request = 1)
 16:03:49.524    +0.412s  PASS   brake_pressure = 86.0  [>= 80]  after 0.411s (timeout 0.8s since brake_request = 1)
@@ -161,15 +163,25 @@ A signal is a SUT variable, declared as an `Input` (the test drives it) or an `O
 | `sut.check_until(condition, timeout, since=None)` | Becomes true **within** `timeout` s |
 | `sut.check_stable(condition, duration)` | Stays true for the **whole** `duration` s |
 | `sut.check_at(condition, at, tolerance=0.1, since=None)` | **Starts** being true at `at` ± `tolerance` s |
+| `with sut.holding(condition):` | Stays true **during everything** in the block |
 | `sut.wait(seconds)` | Sleep |
 | `sut.log(message)` | Add a note to the report (test step, rationale) |
 
 - **Count time from the stimulus.** Without `since=`, a limit counts from the moment of the call, so a second check gets extra time. With `since=request`, every limit counts from that write.
-- **Prove the starting point.** `check_until(brake_status == 1, ...)` also passes if the brake was already engaged. `sut.require(brake_status == 0)` before the stimulus rules that out.
+- **Something already true is not an effect.** With `since=request`, a check fails if the condition was already true the last time the signal was read before that write (ammtest reads every variable before each test). `sut.require(brake_status == 0)` before the stimulus proves the starting point. Without `since=`, there is no such protection.
+- **One thing while another happens:**
+
+  ```python
+  with sut.holding(warning_lamp == 1):
+      request = sut.write(brake_request, 1)
+      sut.check_until(brake_status == 1, timeout=0.5, since=request)
+  ```
+
+  The held condition is sampled at the start and end of the block, after each write, and during its timed checks and waits. It counts as one check. The report gives the number of samples and the largest gap, because a change shorter than that gap can be missed.
 - **Checks are soft.** A failed check is logged and recorded, and the test goes on. The test FAILs at the end if any check failed, and the report lists each failure with `file:line`.
 - **`require` is not a check.** It stops the test (FAIL) when it is not met, but meeting it does not verify anything: a test with only preconditions is an ERROR.
 - **A test must make at least one check.** Without one it verified nothing, so it is an ERROR. A passing plain `assert` leaves nothing in the report and does not count.
-- **`check_stable` reports what it rests on:** the number of samples, how many times the SUT refreshed the value, and the largest gap between samples. `0 SUT updates` means the whole window rests on one value received before it.
+- **`check_stable` and `holding` report what they rest on:** the number of samples, how many times the SUT refreshed the value, and the largest gap between samples. `0 SUT updates` means the whole window rests on one value received before it.
 - **Timed checks sample every 10 ms** (`interval=` to change it). Measured times have that resolution plus one ammio round trip. They can never be finer than the bus cycle of ammio's interface (`period_ms`, 100 ms by default).
 
 ### Variables are checked against ammio's variable table
@@ -292,7 +304,7 @@ Configuration management of the evidence:
 
 ## Design for qualification
 
-- **Small and reviewable.** About 1,800 lines including docstrings, a single runtime dependency (`pynng`), and no plugins or hidden configuration.
+- **Small and reviewable.** About 1,900 lines including docstrings, a single runtime dependency (`pynng`), and no plugins or hidden configuration.
 - **Deterministic evidence.** Report text comes from explicit condition objects, never from parsing source code. Values are logged as ammio actually stores them.
 - **Verified.** The framework has its own test suite (`uv run pytest`), run against an in-process fake ammio that mirrors ammio's protocol (error codes, directions, C-cast storage). CI runs it on Linux and Windows, with Python 3.12 and 3.13.
 
