@@ -18,7 +18,8 @@ from . import evidence
 from .client import AmmioClient, AmmioConnectionError, AmmioError
 from .discovery import Case, CollectionError, SafeState, discover
 from .evidence import Logger, Out, Outcome, Term, format_exception, last_line
-from .sut import DEFAULT_MAX_AGE, Sut, require_nonneg
+from .signals import built, declared
+from .sut import DEFAULT_MAX_AGE, PreconditionFailed, Sut, require_nonneg, signal_problem
 
 EXIT_PASS, EXIT_FAIL, EXIT_ERROR = 0, 1, 2
 _INTERRUPTED = "interrupted by user"
@@ -39,6 +40,8 @@ def _apply_safe_state(safe_state: SafeState, client: AmmioClient, log: Logger, m
     sut = Sut(client, log, max_age)
     try:
         _call(safe_state.func, sut)
+    except PreconditionFailed:
+        pass  # recorded in sut.failures
     except KeyboardInterrupt:
         return _INTERRUPTED
     except BaseException as e:  # also sys.exit()
@@ -68,16 +71,23 @@ def _execute(outcome: Outcome, client: AmmioClient, sut: Sut, out: Out, log: Log
         evidence.write_snapshot(out, sut._snapshot())
         out.section("LOG")
         log.restart()
+        built.clear()
         t0 = time.monotonic()
         try:
             _call(case.func, sut)
         finally:
             outcome.duration = time.monotonic() - t0
+        unused = [f"{c.signal.name} {c}" for c in built if not c.used]
         if sut.failures:
             outcome.status = "FAIL"
+        elif unused:
+            outcome.status = "ERROR"
+            outcome.error = f"condition written but never checked (missing sut.check?): {', '.join(unused)}"
         elif not sut.passed:
             outcome.status = "ERROR"
             outcome.error = "the test made no checks, so it verified nothing (a plain assert leaves no evidence)"
+    except PreconditionFailed:  # recorded in sut.failures
+        outcome.status = "FAIL"
     except AssertionError as e:
         outcome.status, outcome.error = "FAIL", format_exception(e)
     except AmmioConnectionError as e:
@@ -162,6 +172,7 @@ def run(path: str | Path, endpoint: str, results: str | Path = "results", verbos
     except ValueError as e:
         raise CollectionError(str(e)) from None
     cases = discover(path)
+    signals = list(declared)
     if not cases:
         raise CollectionError(f"no @ammtest tests found in {path}")
 
@@ -173,8 +184,13 @@ def run(path: str | Path, endpoint: str, results: str | Path = "results", verbos
     final_safe_state = None
 
     with AmmioClient(endpoint) as client:
-        if not client.list_vars():
+        variables = {v["var_id"]: v for v in client.list_vars()}
+        if not variables:
             raise AmmioError(f"ammio at {endpoint} exposes no variables: is it fully initialized?")
+        # Before the rig moves: every declared signal must exist, with the right direction.
+        problems = sorted({p for p in (signal_problem(s, variables) for s in signals) if p})
+        if problems:
+            raise CollectionError(f"signals do not match ammio at {endpoint}:\n  " + "\n  ".join(problems))
         shown_dir = _new_run_dir(Path(results), started)
         run_dir = shown_dir.absolute()  # a test may change the working directory
         try:

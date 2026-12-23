@@ -7,6 +7,7 @@ rejected as "missing value"), and C-cast storage per type.
 
 import json
 import struct
+import sys
 import threading
 import time
 import uuid
@@ -23,6 +24,8 @@ def c_cast(vtype, value):
         bits, signed = INT_BITS[vtype]
         v = int(value) & ((1 << bits) - 1)  # truncation + wrap, like a C cast
         return v - (1 << bits) if signed and v >= 1 << (bits - 1) else v
+    if vtype == "bool":
+        return bool(value)
     if vtype == "float32":
         return struct.unpack("<f", struct.pack("<f", value))[0]
     return float(value)
@@ -108,6 +111,18 @@ class FakeAmmio:
         self._stop.set()
         self._thread.join()
         self._socket.close()
+
+
+@pytest.fixture(autouse=True)
+def fresh_imports(monkeypatch):
+    """A real run is one process: suites created by other tests must not leave their helpers loaded."""
+    before = set(sys.modules)
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    yield
+    for name in set(sys.modules) - before:
+        file = getattr(sys.modules[name], "__file__", None) or ""
+        if "pytest-of-" in file:
+            del sys.modules[name]
 
 
 @pytest.fixture
