@@ -7,7 +7,8 @@ import textwrap
 import pytest
 
 from ammtest.cli import main
-from ammtest.runner import CollectionError, discover, run
+from ammtest.discovery import CollectionError, discover
+from ammtest.runner import run
 
 HEADER = "from ammtest import ammtest, between\n\n"
 

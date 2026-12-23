@@ -7,7 +7,8 @@ import sys
 
 from . import __version__
 from .client import AmmioClient, AmmioError
-from .runner import EXIT_ERROR, EXIT_FAIL, EXIT_PASS, Case, CollectionError, discover, run
+from .discovery import Case, CollectionError, discover
+from .runner import EXIT_ERROR, EXIT_FAIL, EXIT_PASS, run
 from .sut import DEFAULT_MAX_AGE
 
 DEFAULT_ENDPOINT = "tcp://127.0.0.1:5555"
