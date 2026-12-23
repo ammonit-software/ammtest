@@ -185,7 +185,7 @@ def safe_state(sut):
     sut.check_until("brake_status", 0, timeout=1.0)
 ```
 
-- **When it runs:** before every test, and at the end of the run. That includes a run stopped by a test error or by Ctrl+C.
+- **When it runs:** before every test, and at the end of the run. That includes a run stopped by a test error, by Ctrl+C, or because the evidence can't be written (disk full).
 - **What it gives you:** every test starts from a known state, and the rig is never left half-way through a test.
 - **Which file is used:** the nearest `_safe_state.py` in the test's folder or any parent folder. Different subfolders can have different ones.
 - **Where it's logged:** the safe state applied before a test is in that test's report, followed by a snapshot of every variable (INITIAL STATE). The one applied at the end of the run is in `safe_state.txt`.
@@ -197,7 +197,7 @@ def safe_state(sut):
 |--------|------|
 | `PASS` | No check failed |
 | `FAIL` | A check failed, or a plain `assert` failed |
-| `ERROR` | The test could not execute: unknown variable, refused write, stale SUT output, bug in the test, safe state failed |
+| `ERROR` | The test could not execute: unknown variable, refused write, stale SUT output, bug in the test, `sys.exit()`, safe state failed |
 
 If the connection to ammio is lost, a safe state fails, or you press Ctrl+C, the run stops. The remaining tests are reported as `NOT RUN`.
 
@@ -205,7 +205,10 @@ If the connection to ammio is lost, a safe state fails, or you press Ctrl+C, the
 
 - `ammtest run` takes a file, a folder (searched recursively), or `file::test_name`. Files run in sorted order, and tests within a file run in definition order.
 - Files and folders starting with `.` or `_` are skipped, so put shared code in `_helpers.py` and `from _helpers import ...` it.
-- If any file fails to import, or a test has the wrong signature, nothing runs (exit code 2).
+- If any file fails to import, a test has the wrong signature, or two tests in a file share a name, nothing runs (exit code 2).
+- Tests are plain functions: one written with `async` or `yield` is an ERROR, because its body would never run.
+- Helpers in different folders need different names. Python loads each module name once, so a second `_helpers.py` would silently be replaced by the first; ammtest refuses to run instead.
+- `python -O` is refused, because it removes `assert` statements.
 
 ## Command line
 
@@ -225,7 +228,7 @@ ammtest trace <path> --reqs reqs.csv [--col N] [--delimiter ";"] [--skip-header]
 |-----------|---------|
 | `0` | All tests passed / traceability complete |
 | `1` | A test failed or errored / traceability gap |
-| `2` | Could not run or complete: bad usage, import error, no tests, ammio unreachable or lost, safe state failed, Ctrl+C |
+| `2` | Could not run or complete: bad usage, import error, no tests, ammio unreachable or lost, safe state failed, evidence not writable, Ctrl+C |
 
 ## Results
 
@@ -239,13 +242,13 @@ results/2026-11-24_16-03-48/
 
 Configuration management of the evidence:
 
-- **Exact code identified:** each report records the SHA-256 of the test file and of the safe-state file, plus the git commit.
+- **Exact code identified:** each report records the SHA-256 of the test file and of the safe-state file, plus the git commit. The bytes that are hashed are the bytes that run, never a cached `.pyc`. Imported helper files are not hashed.
 - **Uncommitted changes flagged:** an executed file that is modified or untracked is marked `(UNCOMMITTED CHANGES)`. The run also ends with a warning, so an informal run can't pass as formal evidence.
 - **Reports can't be edited unnoticed:** `results.json` holds the SHA-256 of every report.
 
 ## Design for qualification
 
-- **Small and reviewable.** About 1,300 lines including docstrings, a single runtime dependency (`pynng`), and no plugins or hidden configuration.
+- **Small and reviewable.** About 1,500 lines including docstrings, a single runtime dependency (`pynng`), and no plugins or hidden configuration.
 - **Deterministic evidence.** Report text comes from explicit condition objects, never from parsing source code. Values are logged as ammio actually stores them.
 - **Verified.** The framework has its own test suite (`uv run pytest`), run against an in-process fake ammio that mirrors ammio's protocol (error codes, directions, C-cast storage). CI runs it on Linux and Windows, with Python 3.12 and 3.13.
 

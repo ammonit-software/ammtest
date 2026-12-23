@@ -42,6 +42,8 @@ def _read_requirements(path: str, col: int, delimiter: str, skip_header: bool) -
             rows = list(csv.reader(f, delimiter=delimiter))
     except FileNotFoundError:
         raise CollectionError(f"requirements file not found: {path}") from None
+    except (csv.Error, ValueError) as e:  # not CSV, not UTF-8, bad delimiter
+        raise CollectionError(f"cannot read requirements file {path}: {e}") from e
     if skip_header:
         rows = rows[1:]
     ids = (row[col - 1].strip() for row in rows if len(row) >= col)
@@ -153,8 +155,11 @@ def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
         return args.func(args)
-    except (CollectionError, AmmioError) as e:
+    except (CollectionError, AmmioError, OSError) as e:
         print(f"ammtest: error: {e}", file=sys.stderr)
+        return EXIT_ERROR
+    except KeyboardInterrupt:
+        print("ammtest: interrupted by user", file=sys.stderr)
         return EXIT_ERROR
 
 

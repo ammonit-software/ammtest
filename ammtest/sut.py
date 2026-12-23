@@ -53,6 +53,7 @@ def stored_value(var_id: str, vtype: str | None, value: Value) -> Value:
             raise ValueError(f"cannot write {value!r} to {var_id!r}: out of float32 range") from None
     return value
 
+
 Log = Callable[..., None]
 
 
@@ -89,9 +90,11 @@ def _print_log(text: str, style: str = "") -> None:
     print(text)
 
 
-def _nonneg(name: str, value: float) -> None:
-    if not isinstance(value, (int, float)) or value < 0:
-        raise ValueError(f"{name} must be a number >= 0, got {value!r}")
+def require_nonneg(**values: float) -> None:
+    """NaN is refused too: every comparison with it is false, so a limit of NaN never triggers."""
+    for name, value in values.items():
+        if not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+            raise ValueError(f"{name} must be a finite number >= 0, got {value!r}")
 
 
 class Sut:
@@ -111,7 +114,7 @@ class Sut:
     """
 
     def __init__(self, client: AmmioClient, log: Log = _print_log, max_age: float = DEFAULT_MAX_AGE):
-        _nonneg("max_age", max_age)
+        require_nonneg(max_age=max_age)
         self._client = client
         self._log = log
         self.max_age = max_age
@@ -143,7 +146,7 @@ class Sut:
 
     def wait(self, seconds: float) -> None:
         """Sleep for `seconds`."""
-        _nonneg("seconds", seconds)
+        require_nonneg(seconds=seconds)
         self._log(f"WAIT   {seconds}s")
         time.sleep(seconds)
 
@@ -162,7 +165,7 @@ class Sut:
 
     def check_until(self, var_id: str, expected: Any, timeout: float, interval: float = POLL_INTERVAL) -> bool:
         """`var_id` satisfies `expected` at some point within `timeout` seconds."""
-        _nonneg("timeout", timeout)
+        require_nonneg(timeout=timeout, interval=interval)
         self._var(var_id)
         cond = as_condition(expected)
         start = time.monotonic()
@@ -184,7 +187,7 @@ class Sut:
 
     def check_stable(self, var_id: str, expected: Any, duration: float, interval: float = POLL_INTERVAL) -> bool:
         """`var_id` satisfies `expected` continuously for `duration` seconds."""
-        _nonneg("duration", duration)
+        require_nonneg(duration=duration, interval=interval)
         self._var(var_id)
         cond = as_condition(expected)
         start = time.monotonic()
@@ -210,8 +213,7 @@ class Sut:
 
         Already satisfied at the first sample counts as a transition at ~0s.
         """
-        _nonneg("at", at)
-        _nonneg("tolerance", tolerance)
+        require_nonneg(at=at, tolerance=tolerance, interval=interval)
         self._var(var_id)
         cond = as_condition(expected)
         window = f"expected {at}s +- {tolerance}s"

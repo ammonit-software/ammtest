@@ -33,6 +33,7 @@ class AmmioClient:
     def __init__(self, endpoint: str, timeout: float = 5.0, retries: int = 3):
         self.endpoint = endpoint
         self.timeout = timeout
+        self._errors: dict = {}  # error code -> name, as reported by ammio
         ms = int(timeout * 1000)
         self._socket = pynng.Req0(send_timeout=ms, recv_timeout=ms)
         try:

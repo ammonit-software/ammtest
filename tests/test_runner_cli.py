@@ -1,7 +1,9 @@
 import hashlib
 import json
+import os
 import shutil
 import subprocess
+import sys
 import textwrap
 
 import pytest
@@ -419,3 +421,137 @@ def test_cli_trace_reqs_complete(tmp_path, capsys):
     write(tmp_path / "t", "t.py", "@ammtest(requirements={'REQ-1': 'A'})\ndef test(sut): pass\n")
     (tmp_path / "reqs.txt").write_text("REQ-1\n")
     assert main(["trace", str(tmp_path / "t"), "--reqs", str(tmp_path / "reqs.txt")]) == 0
+
+
+# --- a test that did not really run must never pass -------------------------------
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "async def test(sut):\n    sut.check('pressure', 0)\n",
+        "def test(sut):\n    sut.check('pressure', 0)\n    yield\n",
+        "def test(sut):\n    raise SystemExit(0)\n",
+    ],
+    ids=["async", "generator", "sys.exit"],
+)
+def test_test_that_did_not_complete_is_an_error(sut_vars, tmp_path, body):
+    write(tmp_path, "_safe_state.py", SAFE_STATE, header="")
+    write(tmp_path, "t.py", "@ammtest()\n" + body)
+    assert main(["run", str(tmp_path / "t.py"), "-e", sut_vars.endpoint, "-r", str(tmp_path / "results")]) == 1
+    data = outputs(tmp_path / "results")[1]
+    assert data["tests"][0]["status"] == "ERROR"
+    assert data["final_safe_state"] == "applied"
+
+
+def test_async_safe_state_is_a_failure(sut_vars, tmp_path):
+    write(tmp_path, "_safe_state.py", "async def safe_state(sut):\n    sut.write('brake_request', 1)\n", header="")
+    write(tmp_path, "t.py", "@ammtest()\ndef test(sut): pass\n")
+    assert run(tmp_path / "t.py", sut_vars.endpoint, tmp_path / "results") == 2
+
+
+@pytest.mark.parametrize(
+    "body, match",
+    [
+        ("raise SystemExit(0)\n", "cannot import"),
+        ("@ammtest()\ndef test(sut): pass\n\n@ammtest()\ndef test(sut): pass\n", "more than one test named test"),
+        ("@ammtest()\ndef test(sut): pass\n\nalias = test\n", "more than one test named test"),
+    ],
+    ids=["exit at import", "redefined", "alias"],
+)
+def test_lost_tests_are_a_collection_error(tmp_path, body, match):
+    write(tmp_path, "t.py", body)
+    with pytest.raises(CollectionError, match=match):
+        discover(tmp_path)
+
+
+def test_helpers_with_the_same_name_are_refused(tmp_path):
+    for folder in ("s1", "s2"):
+        write(tmp_path, f"{folder}/_same_helper.py", f"FOLDER = '{folder}'\n", header="")
+        write(tmp_path, f"{folder}/t.py", "from _same_helper import FOLDER\n\n@ammtest()\ndef test(sut): pass\n")
+    with pytest.raises(CollectionError, match="'import _same_helper' should load .*s2"):
+        discover(tmp_path)
+
+
+def test_helper_shared_from_the_root_is_accepted(tmp_path):
+    write(tmp_path, "_root_helper.py", "X = 1\n", header="")
+    for folder in ("s1", "s2"):
+        write(tmp_path, f"{folder}/t.py", "from _root_helper import X\n\n@ammtest()\ndef test(sut): pass\n")
+    assert len(discover(tmp_path)) == 2
+
+
+def test_hashed_source_is_what_runs(tmp_path):
+    for text in ("OLD", "NEW"):  # same size and mtime: a cached .pyc would look valid
+        path = write(tmp_path, "t.py", f"@ammtest(description='{text}')\ndef test(sut): pass\n")
+        os.utime(path, (1e9, 1e9))
+        case = discover(path)[0]
+        assert case.meta.description == text
+        assert case.sha256 == hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def test_python_optimize_is_refused(tmp_path):
+    write(tmp_path, "t.py", "@ammtest()\ndef test(sut):\n    assert False\n")
+    done = subprocess.run([sys.executable, "-O", "-m", "ammtest", "run", str(tmp_path)], capture_output=True, text=True)
+    assert done.returncode == 2 and "removes the assert statements" in done.stderr
+
+
+# --- the run itself breaks --------------------------------------------------------
+
+
+def test_ctrl_c_during_safe_state_still_applies_it_at_the_end(sut_vars, tmp_path):
+    write(tmp_path, "_safe_state.py", """
+        calls = []
+
+        def safe_state(sut):
+            calls.append(1)
+            if len(calls) == 1:
+                raise KeyboardInterrupt
+            sut.write("brake_request", 1)
+        """, header="")
+    write(tmp_path, "t.py", "@ammtest()\ndef test(sut): pass\n")
+    assert run(tmp_path / "t.py", sut_vars.endpoint, tmp_path / "results") == 2
+    data = outputs(tmp_path / "results")[1]
+    assert data["aborted"] == "interrupted by user"
+    assert data["final_safe_state"] == "applied"
+    assert sut_vars.values["brake_request"] == 1
+
+
+@pytest.mark.parametrize("error, message", [(OSError("disk full"), "disk full"), (KeyboardInterrupt(), "interrupted")])
+def test_safe_state_is_applied_when_evidence_breaks(sut_vars, tmp_path, monkeypatch, capsys, error, message):
+    write(tmp_path, "_safe_state.py", SAFE_STATE, header="")
+    write(tmp_path, "t.py", "@ammtest()\ndef test(sut):\n    sut.write('brake_request', 0)\n")
+
+    def broken(*args):
+        raise error
+
+    monkeypatch.setattr("ammtest.evidence.write_test_result", broken)
+    assert main(["run", str(tmp_path / "t.py"), "-e", sut_vars.endpoint, "-r", str(tmp_path / "results")]) == 2
+    captured = capsys.readouterr()
+    assert "safe state APPLIED" in captured.out and message in captured.err
+    assert sut_vars.values["brake_request"] == 1
+
+
+def test_test_may_change_the_working_directory(sut_vars, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    write(tmp_path, "t.py", """
+        import os
+
+        @ammtest()
+        def test_1(sut):
+            os.chdir("..")
+
+        @ammtest()
+        def test_2(sut):
+            pass
+        """)
+    assert run("t.py", sut_vars.endpoint) == 0
+    assert outputs(tmp_path / "results")[1]["totals"]["passed"] == 2
+
+
+def test_unusable_paths_exit_2(sut_vars, tmp_path, capsys):
+    path = write(tmp_path, "t.py", "@ammtest(requirements={'REQ-1': 'A'})\ndef test(sut): pass\n")
+    (tmp_path / "file").write_bytes(b"\xff\xfe\xff")
+    assert main(["run", str(path), "-e", sut_vars.endpoint, "-r", str(tmp_path / "file")]) == 2
+    assert main(["trace", str(path), "--reqs", str(tmp_path)]) == 2  # a folder
+    assert main(["trace", str(path), "--reqs", str(tmp_path / "file")]) == 2  # not UTF-8
+    assert "cannot read requirements file" in capsys.readouterr().err

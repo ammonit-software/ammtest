@@ -5,9 +5,12 @@ be completed (collection error, no tests, ammio unreachable or lost, safe state
 failed, Ctrl+C).
 """
 
+import inspect
+import io
 import os
 import sys
 import time
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 
@@ -15,9 +18,19 @@ from . import evidence
 from .client import AmmioClient, AmmioConnectionError, AmmioError
 from .discovery import Case, CollectionError, SafeState, discover
 from .evidence import Logger, Out, Outcome, Term, format_exception, last_line
-from .sut import DEFAULT_MAX_AGE, Sut
+from .sut import DEFAULT_MAX_AGE, Sut, require_nonneg
 
 EXIT_PASS, EXIT_FAIL, EXIT_ERROR = 0, 1, 2
+_INTERRUPTED = "interrupted by user"
+
+
+def _call(func: Callable, sut: Sut) -> None:
+    """Call a test or safe_state function, making sure its body really ran."""
+    result = func(sut)
+    if inspect.iscoroutine(result) or inspect.isgenerator(result) or inspect.isasyncgen(result):
+        if not inspect.isasyncgen(result):
+            result.close()
+        raise TypeError(f"{func.__name__} did not run: it must be a plain function, without async or yield")
 
 
 def _apply_safe_state(safe_state: SafeState, client: AmmioClient, log: Logger, max_age: float) -> str | None:
@@ -25,10 +38,10 @@ def _apply_safe_state(safe_state: SafeState, client: AmmioClient, log: Logger, m
     log.restart()
     sut = Sut(client, log, max_age)
     try:
-        safe_state.func(sut)
+        _call(safe_state.func, sut)
     except KeyboardInterrupt:
-        return "interrupted by user"
-    except Exception as e:
+        return _INTERRUPTED
+    except BaseException as e:  # also sys.exit()
         return format_exception(e)
     if sut.failures:
         return f"{len(sut.failures)} check(s) failed: " + "; ".join(f.message for f in sut.failures)
@@ -41,6 +54,10 @@ def _execute(outcome: Outcome, client: AmmioClient, sut: Sut, out: Out, log: Log
     if case.safe_state:
         out.section("SAFE STATE")
         problem = _apply_safe_state(case.safe_state, client, log, sut.max_age)
+        if problem == _INTERRUPTED:  # the safe state itself is fine: it is applied at the end of the run
+            outcome.status, outcome.error = "ERROR", "interrupted by user during the safe state, test not run"
+            outcome.abort = _INTERRUPTED
+            return
         if problem:
             outcome.status, outcome.error = "ERROR", f"safe state failed, test not run:\n{problem}"
             outcome.abort = f"safe state failed before {case.id}: {last_line(problem)}"
@@ -53,7 +70,7 @@ def _execute(outcome: Outcome, client: AmmioClient, sut: Sut, out: Out, log: Log
         log.restart()
         t0 = time.monotonic()
         try:
-            case.func(sut)
+            _call(case.func, sut)
         finally:
             outcome.duration = time.monotonic() - t0
         if sut.failures:
@@ -64,9 +81,9 @@ def _execute(outcome: Outcome, client: AmmioClient, sut: Sut, out: Out, log: Log
         outcome.status, outcome.error = "ERROR", format_exception(e)
         outcome.abort, outcome.unsafe = f"connection to ammio lost: {e}", "connection lost"
     except KeyboardInterrupt:
-        outcome.status, outcome.error = "ERROR", "interrupted by user"
-        outcome.abort = "interrupted by user"
-    except Exception as e:
+        outcome.status, outcome.error = "ERROR", _INTERRUPTED
+        outcome.abort = _INTERRUPTED
+    except BaseException as e:  # also sys.exit(): it must not end the run, let alone with exit code 0
         outcome.status, outcome.error = "ERROR", format_exception(e)
 
 
@@ -108,12 +125,21 @@ def _final_safe_state(safe_state: SafeState, client: AmmioClient, run_dir: Path,
     return f"FAILED: {last_line(problem)}" if problem else "applied"
 
 
+def _emergency_safe_state(safe_state: SafeState, client: AmmioClient, max_age: float, term: Term) -> None:
+    """Safe state when the run itself breaks (e.g. disk full): logged to the terminal only."""
+    term.write("\nrun interrupted, applying safe state", "ERROR")
+    problem = _apply_safe_state(safe_state, client, Logger(Out(io.StringIO(), term)), max_age)
+    term.write(f"safe state FAILED: {last_line(problem)}" if problem else "safe state APPLIED",
+               "ERROR" if problem else "PASS")
+
+
 def _new_run_dir(results: Path, now: datetime) -> Path:
+    results.mkdir(parents=True, exist_ok=True)
     base = results / now.strftime("%Y-%m-%d_%H-%M-%S")
     candidate, n = base, 1
     while True:
         try:
-            candidate.mkdir(parents=True)
+            candidate.mkdir()
             return candidate
         except FileExistsError:
             n += 1
@@ -123,12 +149,16 @@ def _new_run_dir(results: Path, now: datetime) -> Path:
 def run(path: str | Path, endpoint: str, results: str | Path = "results", verbose: bool = False,
         max_age: float = DEFAULT_MAX_AGE) -> int:
     """Discover and run every test under `path`. Returns the process exit code."""
+    if sys.flags.optimize:
+        raise CollectionError("python -O (PYTHONOPTIMIZE) removes the assert statements of the tests: run without it")
+    try:
+        require_nonneg(max_age=max_age)
+    except ValueError as e:
+        raise CollectionError(str(e)) from None
     cases = discover(path)
     if not cases:
         raise CollectionError(f"no @ammtest tests found in {path}")
 
-    if not isinstance(max_age, (int, float)) or max_age < 0:
-        raise CollectionError(f"max age must be a number of seconds >= 0, got {max_age!r}")
     ctx = evidence.run_context(endpoint, max_age)
     term = Term(sys.stdout.isatty() and "NO_COLOR" not in os.environ)
     files = {c.path for c in cases} | {c.safe_state.path for c in cases if c.safe_state}
@@ -140,20 +170,25 @@ def run(path: str | Path, endpoint: str, results: str | Path = "results", verbos
     with AmmioClient(endpoint) as client:
         if not client.list_vars():
             raise AmmioError(f"ammio at {endpoint} exposes no variables: is it fully initialized?")
-        run_dir = _new_run_dir(Path(results), started)
-        for case in cases:
-            outcomes.append(_run_one(case, client, run_dir, ctx, git[case.path], term, verbose))
-            if outcomes[-1].abort:
-                break
-
-        last = outcomes[-1]
-        if last.unsafe and last.case.safe_state:
-            final_safe_state = f"NOT APPLIED: {last.unsafe}"
-        elif last.case.safe_state:
-            final_safe_state = _final_safe_state(last.case.safe_state, client, run_dir, ctx, term, verbose)
+        shown_dir = _new_run_dir(Path(results), started)
+        run_dir = shown_dir.absolute()  # a test may change the working directory
+        try:
+            for case in cases:
+                outcomes.append(_run_one(case, client, run_dir, ctx, git[case.path], term, verbose))
+                if outcomes[-1].abort:
+                    break
+            last = outcomes[-1]
+            if last.unsafe and case.safe_state:
+                final_safe_state = f"NOT APPLIED: {last.unsafe}"
+            elif case.safe_state:
+                final_safe_state = _final_safe_state(case.safe_state, client, run_dir, ctx, term, verbose)
+        except BaseException:  # not a test error: evidence not writable, or Ctrl+C outside a test
+            if case.safe_state:
+                _emergency_safe_state(case.safe_state, client, max_age, term)
+            raise
 
     not_run = [c.id for c in cases[len(outcomes):]]
     summary = evidence.build_summary(ctx, started, outcomes, not_run, last.abort, final_safe_state, git, run_dir)
     evidence.write_summary(run_dir, summary)
-    evidence.print_summary(term, run_dir, summary)
+    evidence.print_summary(term, shown_dir, summary)
     return {"PASS": EXIT_PASS, "FAIL": EXIT_FAIL, "ERROR": EXIT_ERROR}[summary["status"]]
